@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mountkeeper-core",
+    "crates/mountkeeper",
+    "bindings/python",
+    "bindings/node",
+]
+default-members = ["crates/mountkeeper-core", "crates/mountkeeper"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+repository = "https://github.com/mountkeeper/mountkeeper"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
