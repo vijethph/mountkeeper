@@ -1,0 +1,25 @@
+{
+  "name": "mountkeeper",
+  "version": "0.1.0",
+  "description": "Find NFS mounts, rank space use, link or move files to local disk",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "test": "vitest run"
+  },
+  "napi": {
+    "name": "mountkeeper",
+    "triples": {
+      "defaults": true
+    }
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0",
+    "vitest": "^3.0.0"
+  }
+}

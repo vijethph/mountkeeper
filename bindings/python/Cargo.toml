@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 mountkeeper-core = { path = "../../crates/mountkeeper-core" }
-mountkeeper = { path = "../../crates/mountkeeper" }
+mountkeeper_bin = { package = "mountkeeper", path = "../../crates/mountkeeper" }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
 
 [lints]

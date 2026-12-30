@@ -12,12 +12,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 mountkeeper-core = { path = "../../crates/mountkeeper-core" }
-mountkeeper = { path = "../../crates/mountkeeper" }
-napi = { version = "3", features = ["napi8"] }
+mountkeeper_bin = { package = "mountkeeper", path = "../../crates/mountkeeper" }
+napi = { version = "3", features = ["napi8", "napi4", "tokio_rt"] }
 napi-derive = "3"
 
 [build-dependencies]
 napi-build = "2"
 
-[lints]
-workspace = true
+# napi-derive generates ctor sections that require unsafe; the core keeps forbid.
+[lints.rust]
+unsafe_code = "allow"
