@@ -44,11 +44,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install maturin pytest ruff pyright
-      - run: ruff check bindings/python
-      - run: pyright bindings/python
-      - run: maturin develop --manifest-path bindings/python/Cargo.toml
-      - run: pytest bindings/python/tests -q
+      - run: python -m venv .venv
+      - run: .venv/bin/pip install maturin pytest ruff pyright
+      - run: .venv/bin/ruff check bindings/python
+      - run: .venv/bin/pyright --pythonpath .venv/bin/python bindings/python
+      - run: .venv/bin/maturin develop --manifest-path bindings/python/Cargo.toml
+      - run: .venv/bin/python -m pytest bindings/python/tests -q
 
   node:
     runs-on: ubuntu-24.04
@@ -64,6 +65,8 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - uses: pnpm/action-setup@v6
+        with:
+          version: 12.31.0
       - working-directory: bindings/node
         run: |
           pnpm install --frozen-lockfile

@@ -111,6 +111,8 @@ jobs:
         with:
           node-version: "22"
       - uses: pnpm/action-setup@v6
+        with:
+          version: 12.31.0
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - working-directory: bindings/node
@@ -187,6 +189,8 @@ jobs:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
       - uses: pnpm/action-setup@v6
+        with:
+          version: 12.31.0
       - working-directory: bindings/node
         run: pnpm install --frozen-lockfile
       - uses: actions/download-artifact@v8
