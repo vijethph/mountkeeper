@@ -206,6 +206,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          mkdir -p artifacts
+          ls -la artifacts/*.node
           pnpm exec napi create-npm-dirs
           pnpm exec napi artifacts --output-dir artifacts
           pnpm exec napi prepublish -t npm
