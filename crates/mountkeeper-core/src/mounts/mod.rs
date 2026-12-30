@@ -64,10 +64,14 @@ pub struct LinuxMountProvider {
 }
 impl LinuxMountProvider {
     pub fn new() -> Self {
-        Self { mountinfo_path: PathBuf::from("/proc/self/mountinfo") }
+        Self {
+            mountinfo_path: PathBuf::from("/proc/self/mountinfo"),
+        }
     }
     pub fn from_path(p: impl Into<PathBuf>) -> Self {
-        Self { mountinfo_path: p.into() }
+        Self {
+            mountinfo_path: p.into(),
+        }
     }
 }
 impl Default for LinuxMountProvider {
@@ -118,9 +122,10 @@ pub fn parse_mountinfo(content: &str) -> Result<Vec<MountInfo>> {
         let mount_point = decode_octal(parts.next().unwrap_or(""));
         let options = parts.next().unwrap_or("").to_string();
         let rest: Vec<&str> = parts.collect();
-        let dash = rest.iter().position(|x| *x == "-").ok_or_else(|| {
-            Error::MountParse(format!("line {}: missing '-' separator", n + 1))
-        })?;
+        let dash = rest
+            .iter()
+            .position(|x| *x == "-")
+            .ok_or_else(|| Error::MountParse(format!("line {}: missing '-' separator", n + 1)))?;
         let fs_type = rest.get(dash + 1).copied().unwrap_or("").to_string();
         let source = decode_octal(rest.get(dash + 2).copied().unwrap_or(""));
         let super_options = rest.get(dash + 3).copied().unwrap_or("").to_string();
@@ -234,7 +239,10 @@ mod tests {
         let all = parse_mountinfo(FIXTURE).unwrap();
         let nfs = nfs_mounts(&all);
         // lines: 40 nfs4, 41 nfs, 43 nfs4 ipv6 ; line42 is nfs6 (wrong type), 45 bind duplicate device+root as line40? device 0:37 vs 0:37? check below
-        assert!(nfs.iter().any(|m| m.mount_point == Path::new("/mnt/nas office")));
+        assert!(
+            nfs.iter()
+                .any(|m| m.mount_point == Path::new("/mnt/nas office"))
+        );
         let first = &nfs[0];
         assert_eq!(first.server, "nas01");
         assert_eq!(first.export, Path::new("/home"));

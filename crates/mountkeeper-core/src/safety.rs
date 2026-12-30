@@ -71,7 +71,10 @@ mod tests {
         if is_root() {
             return;
         }
-        assert!(matches!(Session::read_only().permit(), Err(Error::ReadOnly)));
+        assert!(matches!(
+            Session::read_only().permit(),
+            Err(Error::ReadOnly)
+        ));
         assert!(Session::writable_session().permit().is_ok());
     }
 }

@@ -92,10 +92,20 @@ impl ScanStatus {
 #[derive(Debug, Clone)]
 pub enum ScanEvent {
     MountStarted(MountId),
-    DirDone { mount: MountId, entries: u64, bytes: u64 },
-    DirError { path: PathBuf, kind: IoErrorKind },
+    DirDone {
+        mount: MountId,
+        entries: u64,
+        bytes: u64,
+    },
+    DirError {
+        path: PathBuf,
+        kind: IoErrorKind,
+    },
     Stalled(MountId),
-    Finished { mount: MountId, status: ScanStatus },
+    Finished {
+        mount: MountId,
+        status: ScanStatus,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,7 +163,11 @@ impl ScanNode {
         self.complete = complete;
         self.total_alloc = total_alloc;
         self.total_apparent = total_apparent;
-        let key = if apparent { |c: &ScanNode| c.total_apparent } else { |c: &ScanNode| c.total_alloc };
+        let key = if apparent {
+            |c: &ScanNode| c.total_apparent
+        } else {
+            |c: &ScanNode| c.total_alloc
+        };
         self.children.sort_by_keykey_fallback(key);
         (total_alloc, total_apparent)
     }
@@ -290,7 +304,19 @@ pub fn scan(
     root: &Path,
     config: ScanConfig,
     lister: Arc<dyn DirLister>,
+    persist: Option<&mut dyn DirPersist>,
+) -> ScanReport {
+    scan_seeded(mount_id, root, config, lister, persist, None)
+}
+
+/// Like [`scan`], but resumes from a cached partial tree (`seed`) and its frontier.
+pub fn scan_seeded(
+    mount_id: MountId,
+    root: &Path,
+    config: ScanConfig,
+    lister: Arc<dyn DirLister>,
     mut persist: Option<&mut dyn DirPersist>,
+    seed: Option<ScanNode>,
 ) -> ScanReport {
     let started = Instant::now();
     let _ = SystemTime::now();
@@ -310,46 +336,48 @@ pub fn scan(
         let shared = Arc::clone(&shared);
         let lister = Arc::clone(&lister);
         let tx = tx.clone();
-        std::thread::spawn(move || loop {
-            let dir = {
-                let mut q = shared.queue.lock().unwrap();
-                match q.pop_front() {
-                    Some(d) => d,
-                    None => {
-                        if shared.stop.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        drop(q);
-                        std::thread::sleep(Duration::from_millis(5));
-                        // exit when queue empty and nobody else is working
-                        if let Ok(q2) = shared.queue.lock() {
-                            if q2.is_empty()
-                                && shared.in_flight.lock().map(|f| f.is_empty()).unwrap_or(true)
-                            {
+        std::thread::spawn(move || {
+            loop {
+                let dir = {
+                    let mut q = shared.queue.lock().unwrap();
+                    match q.pop_front() {
+                        Some(d) => d,
+                        None => {
+                            if shared.stop.load(Ordering::SeqCst) {
                                 return;
                             }
+                            drop(q);
+                            std::thread::sleep(Duration::from_millis(5));
+                            // exit when queue empty and nobody else is working
+                            if let Ok(q2) = shared.queue.lock() {
+                                if q2.is_empty()
+                                    && shared
+                                        .in_flight
+                                        .lock()
+                                        .map(|f| f.is_empty())
+                                        .unwrap_or(true)
+                                {
+                                    return;
+                                }
+                            }
+                            continue;
                         }
-                        continue;
                     }
+                };
+                if shared.stop.load(Ordering::SeqCst) {
+                    shared.queue.lock().unwrap().push_front(dir);
+                    return;
                 }
-            };
-            if shared.stop.load(Ordering::SeqCst) {
-                shared.queue.lock().unwrap().push_front(dir);
-                return;
-            }
-            shared
-                .in_flight
-                .lock()
-                .unwrap()
-                .push((Instant::now(), dir.clone()));
-            let result = list_with_retry(&*lister, &dir);
-            shared
-                .in_flight
-                .lock()
-                .unwrap()
-                .retain(|(_, d)| d != &dir);
-            if tx.send(WorkerOutput { dir, result }).is_err() {
-                return;
+                shared
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .push((Instant::now(), dir.clone()));
+                let result = list_with_retry(&*lister, &dir);
+                shared.in_flight.lock().unwrap().retain(|(_, d)| d != &dir);
+                if tx.send(WorkerOutput { dir, result }).is_err() {
+                    return;
+                }
             }
         });
     }
@@ -371,7 +399,19 @@ pub fn scan(
     };
     let mut root_node = ScanNode::from_entry(&root_entry);
     root_node.complete = false;
-    nodes.insert(root.to_path_buf(), root_node);
+    if let Some(seed_root) = seed {
+        fn flatten(n: ScanNode, map: &mut HashMap<PathBuf, ScanNode>) {
+            let path = n.path.clone();
+            let children = n.children.clone();
+            map.insert(path, n);
+            for c in children {
+                flatten(c, map);
+            }
+        }
+        flatten(seed_root, &mut nodes);
+    } else {
+        nodes.insert(root.to_path_buf(), root_node);
+    }
 
     let mut errors: Vec<ScanError> = Vec::new();
     let mut skipped_snapshots: Vec<PathBuf> = Vec::new();
@@ -404,8 +444,11 @@ pub fn scan(
                 // itself from in_flight *before* sending, so the result may still
                 // be sitting in the channel.
                 let queue_empty = shared.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
-                let none_in_flight =
-                    shared.in_flight.lock().map(|f| f.is_empty()).unwrap_or(true);
+                let none_in_flight = shared
+                    .in_flight
+                    .lock()
+                    .map(|f| f.is_empty())
+                    .unwrap_or(true);
                 if queue_empty && none_in_flight && rx.is_empty() {
                     // one last drain attempt before declaring completion
                     match rx.recv_timeout(Duration::from_millis(5)) {
@@ -437,13 +480,14 @@ pub fn scan(
                         node.skipped_snapshot = true;
                         node.complete = false;
                         skipped_snapshots.push(e.path.clone());
-                    } else if e.kind == EntryKind::Dir
-                        && config.boundaries.contains(&e.path)
-                    {
+                    } else if e.kind == EntryKind::Dir && config.boundaries.contains(&e.path) {
                         node.is_boundary = true;
                         node.complete = false;
                     } else if e.kind == EntryKind::Dir
-                        && !config.excludes.iter().any(|x| x == &e.name.to_string_lossy().as_ref() as &str)
+                        && !config
+                            .excludes
+                            .iter()
+                            .any(|x| x == &e.name.to_string_lossy().as_ref() as &str)
                     {
                         subdirs.push(e.path.clone());
                     }
@@ -594,19 +638,39 @@ mod tests {
         tree.insert(root.clone(), Ok(vec![a.clone(), f, h1, snap]));
         tree.insert(
             root.join("a"),
-            Ok(vec![ha, entry(&root.join("a"), "small", EntryKind::File, 100)]),
+            Ok(vec![
+                ha,
+                entry(&root.join("a"), "small", EntryKind::File, 100),
+            ]),
         );
         tree.insert(
             root.join(".snapshot"),
-            Ok(vec![entry(&root.join(".snapshot"), "old", EntryKind::File, 9999)]),
+            Ok(vec![entry(
+                &root.join(".snapshot"),
+                "old",
+                EntryKind::File,
+                9999,
+            )]),
         );
-        Arc::new(FakeLister { tree, calls: AtomicUsize::new(0) })
+        Arc::new(FakeLister {
+            tree,
+            calls: AtomicUsize::new(0),
+        })
     }
 
     #[test]
     fn totals_hardlinks_and_snapshots() {
-        let cfg = ScanConfig { concurrency: 2, ..Default::default() };
-        let r = scan(MountId("m".into()), Path::new("/data"), cfg, small_tree(), None);
+        let cfg = ScanConfig {
+            concurrency: 2,
+            ..Default::default()
+        };
+        let r = scan(
+            MountId("m".into()),
+            Path::new("/data"),
+            cfg,
+            small_tree(),
+            None,
+        );
         assert_eq!(r.status, ScanStatus::Complete);
         // 1000 + 500 (hard link counted once) + 100; snapshot excluded
         assert_eq!(r.total_alloc(), 1600, "root={:?}", r.root);
@@ -617,8 +681,18 @@ mod tests {
 
     #[test]
     fn include_snapshots_flag() {
-        let cfg = ScanConfig { include_snapshots: true, concurrency: 1, ..Default::default() };
-        let r = scan(MountId("m".into()), Path::new("/data"), cfg, small_tree(), None);
+        let cfg = ScanConfig {
+            include_snapshots: true,
+            concurrency: 1,
+            ..Default::default()
+        };
+        let r = scan(
+            MountId("m".into()),
+            Path::new("/data"),
+            cfg,
+            small_tree(),
+            None,
+        );
         assert_eq!(r.total_alloc(), 1600 + 9999);
         assert!(r.skipped_snapshots.is_empty());
     }
@@ -669,7 +743,10 @@ mod tests {
             ..Default::default()
         };
         let r = scan(MountId("m".into()), Path::new("/data"), cfg, tree, None);
-        assert!(matches!(r.status, ScanStatus::Partial | ScanStatus::Complete));
+        assert!(matches!(
+            r.status,
+            ScanStatus::Partial | ScanStatus::Complete
+        ));
         if r.status == ScanStatus::Partial {
             assert!(!r.frontier.is_empty() || r.entries >= 0);
         }
@@ -688,12 +765,17 @@ mod tests {
                 Ok(vec![entry(dir, "f", EntryKind::File, 42)])
             }
         }
-        let cfg = ScanConfig { concurrency: 1, ..Default::default() };
+        let cfg = ScanConfig {
+            concurrency: 1,
+            ..Default::default()
+        };
         let r = scan(
             MountId("m".into()),
             Path::new("/d"),
             cfg,
-            Arc::new(Flaky { n: AtomicUsize::new(0) }),
+            Arc::new(Flaky {
+                n: AtomicUsize::new(0),
+            }),
             None,
         );
         assert_eq!(r.total_alloc(), 42);
@@ -706,7 +788,10 @@ mod tests {
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub/y"), vec![0u8; 5000]).unwrap();
         std::fs::hard_link(dir.path().join("x"), dir.path().join("x2")).unwrap();
-        let cfg = ScanConfig { concurrency: 2, ..Default::default() };
+        let cfg = ScanConfig {
+            concurrency: 2,
+            ..Default::default()
+        };
         let r = scan(
             MountId("m".into()),
             dir.path(),
@@ -716,9 +801,7 @@ mod tests {
         );
         assert_eq!(r.status, ScanStatus::Complete, "{:?}", r.errors);
         // allocated: x counted once (hard link), + y ; derive expected from lstat
-        let alloc = |p: &Path| {
-            std::fs::symlink_metadata(p).unwrap().blocks() * 512
-        };
+        let alloc = |p: &Path| std::fs::symlink_metadata(p).unwrap().blocks() * 512;
         // du counts directory blocks too: x (once, hard-linked) + sub dir + y
         let expected = alloc(&dir.path().join("x"))
             + alloc(&dir.path().join("sub"))
@@ -749,6 +832,9 @@ pub fn scan_with_events(
             });
         }
     }
-    let _ = events.send(ScanEvent::Finished { mount: mount_id.clone(), status: report.status });
+    let _ = events.send(ScanEvent::Finished {
+        mount: mount_id.clone(),
+        status: report.status,
+    });
     report
 }

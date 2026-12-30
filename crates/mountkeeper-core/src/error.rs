@@ -42,7 +42,10 @@ impl Error {
         }
     }
     pub fn is_refusal(&self) -> bool {
-        matches!(self, Error::Refused(_) | Error::RootRefused | Error::ReadOnly)
+        matches!(
+            self,
+            Error::Refused(_) | Error::RootRefused | Error::ReadOnly
+        )
     }
 }
 
