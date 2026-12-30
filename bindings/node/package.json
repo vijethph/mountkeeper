@@ -4,7 +4,7 @@
   "description": "Find NFS mounts, rank space use, link or move files to local disk",
   "main": "index.js",
   "types": "index.d.ts",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "engines": {
     "node": ">=22"
   },
@@ -13,14 +13,24 @@
     "test": "vitest run"
   },
   "napi": {
-    "name": "mountkeeper",
-    "triples": {
-      "defaults": true
-    }
+    "binaryName": "mountkeeper",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl"
+    ]
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
-    "@napi-rs/cli": "^3.0.0",
-    "vitest": "^3.0.0"
-  }
+    "@napi-rs/cli": "^3.13.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vijethph/mountkeeper.git"
+  },
+  "packageManager": "pnpm@12.31.0"
 }

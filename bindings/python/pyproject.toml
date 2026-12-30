@@ -7,7 +7,7 @@ name = "mountkeeper"
 version = "0.1.0"
 description = "Find NFS mounts, rank space use, link or move files to local disk"
 requires-python = ">=3.11"
-license = { text = "MIT OR Apache-2.0" }
+license = { text = "MIT" }
 authors = [{ name = "mountkeeper contributors" }]
 
 [tool.ruff]

@@ -15,7 +15,7 @@ move = []
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.9"
+toml = "1"
 crossbeam-channel = "0.5"
 rusqlite = { version = "0.44", features = ["bundled"] }
 blake3 = "1.8"

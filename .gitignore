@@ -384,4 +384,4 @@ tmp/
 docs/
 .ruff_cache
 .superpowers
-
+tasks/

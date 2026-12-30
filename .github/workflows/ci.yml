@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
 
-# TODO(manual): pin actions by commit SHA once SHAs are recorded for this repo.
+# Action refs track the latest major version of each action.
 permissions:
   contents: read
 
@@ -12,7 +12,7 @@ jobs:
   rust:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.89"
@@ -28,7 +28,7 @@ jobs:
   msrv:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.89"
@@ -40,8 +40,8 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install maturin pytest ruff pyright
@@ -56,19 +56,19 @@ jobs:
       matrix:
         node-version: [22, 24]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
       - working-directory: bindings/node
         run: |
           pnpm install --frozen-lockfile
           pnpm exec napi build --platform
-          pnpm exec tsc --noEmit --strict index.d.ts || true
+          pnpm exec tsc --noEmit --strict --types node index.d.ts
           pnpm exec vitest run
 
   nfs:
@@ -77,5 +77,5 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo bash tests/nfs/run.sh

@@ -9,10 +9,6 @@ lists your NFS mounts, scans them, and ranks directories and files by size.
 mountkeeper can also link an item into a local workspace, or move the item to
 local disk.
 
-The name `mountkeeper` checked free on crates.io, PyPI, and npm on
-30 December 2026. The first release is not published yet. Build from source
-for now. The Installation section gives the steps.
-
 ## Table of contents
 
 - [About the project](#about-the-project)
