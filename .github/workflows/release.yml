@@ -1,0 +1,212 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Builds artifacts on a version tag and smoke-tests them, then publishes:
+# crates.io (OIDC trusted publishing), PyPI (OIDC pending publisher), and
+# npm (automation-token bootstrap until trusted publishers exist for the
+# root and platform packages, then switch the npm job to OIDC by removing
+# NODE_AUTH_TOKEN). See the internal release runbook before the first tag.
+# Publish jobs run only on tag pushes, never on workflow_dispatch.
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release -p mountkeeper --target ${{ matrix.target }}
+      - run: ./target/${{ matrix.target }}/release/mountkeeper mounts --json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/mountkeeper
+          if-no-files-found: error
+
+  wheels:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - target: aarch64-unknown-linux-gnu
+            manylinux: "2_28"
+          - target: x86_64-unknown-linux-musl
+            manylinux: musllinux_1_2
+          - target: aarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          working-directory: bindings/python
+          args: --release -i python3.11 --compatibility pypi -o ../../dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.platform.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: pip install maturin
+      - run: maturin build --sdist --manifest-path bindings/python/Cargo.toml -o dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  node-build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.31.0
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - working-directory: bindings/node
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec napi build --target ${{ matrix.target }} --release --platform
+      - if: ${{ !contains(matrix.target, 'musl') }}
+        working-directory: bindings/node
+        run: pnpm exec vitest run
+      - uses: actions/upload-artifact@v7
+        with:
+          name: node-${{ matrix.target }}
+          path: bindings/node/*.node
+          if-no-files-found: error
+
+  publish-crates:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [binaries, wheels, sdist, node-build]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      # First publish of each crate must be manual with a token (cargo login
+      # token confirmed to have publish permission). This OIDC job works only
+      # after the manual publish and a trusted-publisher config per crate.
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish -p mountkeeper-core
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - run: cargo publish -p mountkeeper
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [wheels, sdist]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/mountkeeper
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-npm:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [node-build]
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.31.0
+      - working-directory: bindings/node
+        run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: node-*
+          path: bindings/node/artifacts
+          merge-multiple: true
+      # Bootstrap path: NPM_TOKEN automation secret publishes the platform
+      # packages and the root package. After a trusted publisher exists for
+      # each of the five packages, delete NPM_TOKEN and the NODE_AUTH_TOKEN
+      # env below, and the same commands publish through OIDC instead.
+      - working-directory: bindings/node
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          pnpm exec napi create-npm-dirs
+          pnpm exec napi artifacts --output-dir artifacts
+          pnpm exec napi prepublish -t npm
+          npm publish --access public

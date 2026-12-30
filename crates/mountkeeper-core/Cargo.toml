@@ -1,0 +1,30 @@
+[package]
+name = "mountkeeper-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Core library for finding NFS mounts and safely linking/moving files to local disk"
+
+[features]
+default = ["move"]
+move = []
+
+[dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+crossbeam-channel = "0.5"
+rusqlite = { version = "0.44", features = ["bundled"] }
+blake3 = "1.8"
+xattr = "1"
+rustix = { version = "1", features = ["fs", "process", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
+proptest = "1"
+
+[lints]
+workspace = true

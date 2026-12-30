@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mountkeeper-core",
+    "crates/mountkeeper",
+    "bindings/python",
+    "bindings/node",
+]
+default-members = ["crates/mountkeeper-core", "crates/mountkeeper"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+repository = "https://github.com/mountkeeper/mountkeeper"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# NOTE: pedantic was tried and dropped for v1 (131 style lints, mostly
+# missing-error-doc/must_use noise); `all` stays deny-able via -D warnings.
+all = "warn"
+
+[profile.release]
+lto = "thin"

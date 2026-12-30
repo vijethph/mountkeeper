@@ -1,0 +1,24 @@
+[package]
+name = "mountkeeper-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Node.js bindings for mountkeeper"
+
+[lib]
+name = "mountkeeper_node"
+crate-type = ["cdylib"]
+
+[dependencies]
+mountkeeper-core = { version = "0.1.0", path = "../../crates/mountkeeper-core" }
+mountkeeper_bin = { version = "0.1.0", package = "mountkeeper", path = "../../crates/mountkeeper" }
+napi = { version = "3", features = ["napi8", "napi4", "tokio_rt"] }
+napi-derive = "3"
+
+[build-dependencies]
+napi-build = "2"
+
+# napi-derive generates ctor sections that require unsafe; the core keeps forbid.
+[lints.rust]
+unsafe_code = "allow"
