@@ -38,16 +38,17 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Journal writes are load-bearing: if one fails, the action must not proceed.
 fn journal_new(
     store: Option<&Store>,
     kind: &str,
     src: &Path,
     dst: &Path,
     link_back: bool,
-) -> String {
+) -> Result<String> {
     let id = new_op_id();
     if let Some(s) = store {
-        let _ = s.create_operation(&Operation {
+        s.create_operation(&Operation {
             id: id.clone(),
             kind: kind.into(),
             src: src.to_path_buf(),
@@ -57,14 +58,15 @@ fn journal_new(
             error: None,
             created_at: now_unix(),
             updated_at: now_unix(),
-        });
+        })?;
     }
-    id
+    Ok(id)
 }
-fn journal_set(store: Option<&Store>, id: &str, state: &str, error: Option<&str>) {
+fn journal_set(store: Option<&Store>, id: &str, state: &str, error: Option<&str>) -> Result<()> {
     if let Some(s) = store {
-        let _ = s.set_operation_state(id, state, error);
+        s.set_operation_state(id, state, error)?;
     }
+    Ok(())
 }
 
 // ---------------- Link ----------------
@@ -122,9 +124,9 @@ pub fn apply_link(
     permit.check()?;
     let mut ids = Vec::new();
     for item in &plan.items {
-        let id = journal_new(journal, "link", &item.src, &item.dst, false);
+        let id = journal_new(journal, "link", &item.src, &item.dst, false)?;
         let res = (|| -> Result<()> {
-            journal_set(journal, &id, "copying", None);
+            journal_set(journal, &id, "copying", None)?;
             if item.dst.symlink_metadata().is_ok() {
                 return Err(Error::AlreadyExists(item.dst.clone()));
             }
@@ -137,13 +139,13 @@ pub fn apply_link(
                 std::env::current_dir()?.join(&item.src)
             };
             std::os::unix::fs::symlink(&target, &item.dst)?;
-            journal_set(journal, &id, "done", None);
+            journal_set(journal, &id, "done", None)?;
             Ok(())
         })();
         match res {
             Ok(()) => ids.push(id),
             Err(e) => {
-                journal_set(journal, &id, "failed", Some(&e.to_string()));
+                journal_set(journal, &id, "failed", Some(&e.to_string()))?;
                 return Err(e);
             }
         }
@@ -178,8 +180,64 @@ struct Snap {
     dev: u64,
     ino: u64,
     size: u64,
-    mtime: i64,
+    mtime_nsec: i64,
     is_dir: bool,
+}
+
+fn fsync_dir(path: &Path) {
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.sync_all();
+    }
+}
+
+fn remove_tree_result(path: &Path) -> Result<()> {
+    std::fs::remove_dir_all(path)
+        .or_else(|_| std::fs::remove_file(path))
+        .map_err(Error::from)
+}
+
+/// Re-validate a tree at apply time (plan may be stale; bindings hold plans):
+/// every entry must be owned by us and be a file/dir/symlink.
+fn validate_tree(root: &Path) -> Result<()> {
+    let uid = current_uid();
+    for (p, md) in walk_tree(root)? {
+        let ft = md.file_type();
+        if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
+            return Err(Error::Refused(format!("{} is a special file", p.display())));
+        }
+        if md.uid() != uid {
+            return Err(Error::Refused(format!(
+                "{} is not owned by the current user",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn hash_tree(root: &Path) -> Result<HashMap<PathBuf, String>> {
+    let mut m = HashMap::new();
+    for (p, md) in walk_tree(root)? {
+        let rel = p.strip_prefix(root).unwrap_or(Path::new("")).to_path_buf();
+        let v = if md.file_type().is_symlink() {
+            format!("link:{}", std::fs::read_link(&p)?.display())
+        } else if md.is_dir() {
+            "dir".to_string()
+        } else if md.is_file() {
+            hash_file(&p)?
+        } else {
+            "special".to_string()
+        };
+        m.insert(rel, v);
+    }
+    Ok(m)
+}
+
+fn trees_equal(a: &Path, b: &Path) -> bool {
+    match (hash_tree(a), hash_tree(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 fn walk_tree(root: &Path) -> Result<Vec<(PathBuf, std::fs::Metadata)>> {
@@ -212,7 +270,7 @@ fn snapshot(root: &Path) -> Result<HashMap<PathBuf, Snap>> {
                 dev: md.dev(),
                 ino: md.ino(),
                 size: md.len(),
-                mtime: md.mtime(),
+                mtime_nsec: md.mtime() * 1_000_000_000 + md.mtime_nsec(),
                 is_dir: md.is_dir(),
             },
         );
@@ -229,11 +287,29 @@ pub fn plan_move(
     all_mounts: &[MountInfo],
 ) -> Result<MovePlan> {
     crate::safety::ensure_not_root()?;
-    if is_on_nfs(workspace, all_mounts) {
+    let workspace_abs = if workspace.is_absolute() {
+        workspace.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(workspace)
+    };
+    let workspace_canon = crate::mounts::canonicalish(&workspace_abs);
+    if is_on_nfs(&workspace_canon, all_mounts) {
         return Err(Error::Refused(format!(
             "workspace {} is on an NFS mount; moves must land on local disk",
             workspace.display()
         )));
+    }
+    // Overlapping or duplicate sources would partially apply; refuse up front.
+    for (i, a) in sources.iter().enumerate() {
+        for b in sources.iter().skip(i + 1) {
+            if is_under(a, b) || is_under(b, a) {
+                return Err(Error::Refused(format!(
+                    "overlapping sources {} and {}; refusing a partial batch",
+                    a.display(),
+                    b.display()
+                )));
+            }
+        }
     }
     let mount_points: HashSet<PathBuf> = all_mounts.iter().map(|m| m.mount_point.clone()).collect();
     let uid = current_uid();
@@ -247,12 +323,23 @@ pub fn plan_move(
                 src.display()
             )));
         }
-        let dst = workspace.join(workspace_rel(mounts, src));
-        if is_under(&dst, src) || dst == *src {
-            return Err(Error::Refused("destination is inside the source".into()));
+        if let Some(m) = mounts
+            .iter()
+            .find(|m| m.read_only && is_under(src, &m.mount_point))
+        {
+            return Err(Error::Refused(format!(
+                "{} is on a read-only mount ({}); the set-aside rename would fail after copying",
+                src.display(),
+                m.mount_point.display()
+            )));
         }
-        if is_under(src, &dst) && dst != *src {
-            return Err(Error::Refused("source is inside the destination".into()));
+        let dst = workspace.join(workspace_rel(mounts, src));
+        let dst_canon = crate::mounts::canonicalish(&dst);
+        let src_canon = crate::mounts::canonicalish(src);
+        if is_under(&dst_canon, &src_canon) || is_under(&src_canon, &dst_canon) {
+            return Err(Error::Refused(
+                "destination is inside the source (or vice versa)".into(),
+            ));
         }
         if dst.symlink_metadata().is_ok() {
             return Err(Error::AlreadyExists(dst));
@@ -417,13 +504,13 @@ fn copy_item(
         return Ok(());
     }
     // regular file
-    if md.nlink() > 1 {
-        if let Some(first) = ctx.hardlinks.get(&(md.dev(), md.ino())) {
-            std::fs::hard_link(first, dst)?;
-            let h = ctx.hashes.get(first).cloned().unwrap_or_default();
-            ctx.hashes.insert(dst.to_path_buf(), h);
-            return Ok(());
-        }
+    if md.nlink() > 1
+        && let Some(first) = ctx.hardlinks.get(&(md.dev(), md.ino()))
+    {
+        std::fs::hard_link(first, dst)?;
+        let h = ctx.hashes.get(first).cloned().unwrap_or_default();
+        ctx.hashes.insert(dst.to_path_buf(), h);
+        return Ok(());
     }
     let mut inp = std::fs::File::open(src)?;
     let mut out = std::fs::OpenOptions::new()
@@ -490,13 +577,10 @@ fn rename_noreplace(old: &Path, new: &Path) -> Result<()> {
     ) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // Fall back to existence-checked rename (e.g. older filesystems).
             if new.symlink_metadata().is_ok() {
                 return Err(Error::AlreadyExists(new.to_path_buf()));
             }
-            let _ = e;
-            std::fs::rename(old, new)?;
-            Ok(())
+            Err(std::io::Error::from(e).into())
         }
     }
 }
@@ -524,7 +608,7 @@ pub fn apply_move_item(
     {
         let src = &item.src;
         let dst = &item.dst;
-        let id = journal_new(journal, "move", src, dst, link_back);
+        let id = journal_new(journal, "move", src, dst, link_back)?;
         let parent = dst
             .parent()
             .ok_or_else(|| Error::Refused("destination has no parent".into()))?;
@@ -536,9 +620,13 @@ pub fn apply_move_item(
             .ok_or_else(|| Error::Refused("source has no parent".into()))?;
 
         let run = (|| -> Result<()> {
+            validate_tree(src)?;
+            if dst.symlink_metadata().is_ok() {
+                return Err(Error::AlreadyExists(dst.clone()));
+            }
             let snap_before = snapshot(src)?;
             let total: u64 = snap_before.values().map(|s| s.size).sum();
-            journal_set(journal, &id, "copying", None);
+            journal_set(journal, &id, "copying", None)?;
             let mut ctx = CopyCtx {
                 hashes: HashMap::new(),
                 hardlinks: HashMap::new(),
@@ -550,7 +638,7 @@ pub fn apply_move_item(
             let copy_hashes = ctx.hashes.clone();
             drop(ctx);
 
-            journal_set(journal, &id, "verified", None);
+            journal_set(journal, &id, "verified", None)?;
             // verify by re-reading the destination against copy-time hashes
             for (p, md2) in walk_tree(&partial)? {
                 if md2.is_file() {
@@ -579,25 +667,65 @@ pub fn apply_move_item(
                 let _ = f.sync_all();
             }
 
-            journal_set(journal, &id, "committed", None);
+            journal_set(journal, &id, "committed", None)?;
             rename_noreplace(&partial, dst)?;
+            if let Some(dp) = dst.parent() {
+                fsync_dir(dp);
+            }
+            fsync_dir(dst);
 
-            journal_set(journal, &id, "set_aside", None);
+            journal_set(journal, &id, "set_aside", None)?;
             std::fs::rename(src, &trash)?;
+            if let Some(sp) = src.parent() {
+                fsync_dir(sp);
+            }
 
-            // re-check inode/size/mtime for every file
+            // re-check inode/size/mtime(nsec) AND content hash for every file:
+            // a same-size edit within the same mtime second must be caught.
+            let rel_hashes: HashMap<PathBuf, String> = copy_hashes
+                .iter()
+                .map(|(p, h)| {
+                    let rel = p
+                        .strip_prefix(&partial)
+                        .unwrap_or(p.as_path())
+                        .to_path_buf();
+                    (rel, h.clone())
+                })
+                .collect();
             let snap_after = snapshot(&trash).unwrap_or_default();
             let mut changed = false;
             for (p, s) in &snap_after {
                 let rel = p.strip_prefix(&trash).unwrap_or(Path::new(""));
                 let orig = src.join(rel);
-                match snap_before.get(&orig) {
-                    Some(b)
-                        if b.dev == s.dev
-                            && b.ino == s.ino
-                            && b.size == s.size
-                            && b.mtime == s.mtime => {}
-                    _ => {
+                let meta_ok = matches!(
+                    snap_before.get(&orig),
+                    Some(b) if b.dev == s.dev
+                        && b.ino == s.ino
+                        && b.size == s.size
+                        && b.mtime_nsec == s.mtime_nsec
+                );
+                if !meta_ok {
+                    changed = true;
+                    break;
+                }
+                if let Ok(md) = std::fs::symlink_metadata(p) {
+                    let content_ok = if md.is_file() {
+                        hash_file(p)
+                            .map(|h| rel_hashes.get(rel).map(|e| *e == h).unwrap_or(false))
+                            .unwrap_or(false)
+                    } else if md.file_type().is_symlink() {
+                        std::fs::read_link(p)
+                            .map(|t| {
+                                rel_hashes
+                                    .get(rel)
+                                    .map(|e| *e == format!("link:{}", t.display()))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        true
+                    };
+                    if !content_ok {
                         changed = true;
                         break;
                     }
@@ -610,7 +738,7 @@ pub fn apply_move_item(
                     &id,
                     "failed",
                     Some("source changed during move; renamed back"),
-                );
+                )?;
                 return Err(Error::Refused(format!(
                     "{} changed during the move; it was renamed back (the verified copy remains at {})",
                     src.display(),
@@ -621,9 +749,12 @@ pub fn apply_move_item(
             if link_back {
                 std::os::unix::fs::symlink(dst, src)?;
             }
-            journal_set(journal, &id, "removed", None);
-            remove_tree(&trash);
-            journal_set(journal, &id, "done", None);
+            journal_set(journal, &id, "removed", None)?;
+            remove_tree_result(&trash)?;
+            if let Some(sp) = src.parent() {
+                fsync_dir(sp);
+            }
+            journal_set(journal, &id, "done", None)?;
             Ok(())
         })();
 
@@ -643,7 +774,7 @@ pub fn apply_move_item(
                 {
                     remove_tree(&partial);
                 }
-                journal_set(journal, &id, "failed", Some(&e.to_string()));
+                journal_set(journal, &id, "failed", Some(&e.to_string()))?;
                 Err(e)
             }
         }
@@ -660,10 +791,7 @@ pub fn apply_move_plan(
 ) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for item in &plan.items {
-        let id = match apply_move_item(item, permit, journal, link_back, &mut *on_progress) {
-            Ok(id) => id,
-            Err(e) => return Err(e),
-        };
+        let id = apply_move_item(item, permit, journal, link_back, &mut *on_progress)?;
         ids.push(id);
     }
     Ok(ids)
@@ -679,8 +807,10 @@ pub struct RecoverReport {
 }
 
 /// Recover from journalled operations. Partial copies are removed;
-/// set-aside sources are only removed when `finish_removals` is set
-/// (the CLI/TUI asks first). Never touches a source that is still in place.
+/// removals are finished (only with `finish_removals`, i.e. the user asked)
+/// and only after the destination is verified against the set-aside tree
+/// by content hash — journal state alone never justifies deleting the
+/// only copy. Anything unverifiable is reported as pending.
 pub fn recover(journal: &Store, finish_removals: bool) -> Result<RecoverReport> {
     let mut report = RecoverReport {
         cleaned_partials: Vec::new(),
@@ -690,41 +820,130 @@ pub fn recover(journal: &Store, finish_removals: bool) -> Result<RecoverReport> 
     for op in journal.operations()? {
         match op.state.as_str() {
             "planned" | "copying" | "verified" => {
+                if op.kind == "link" {
+                    // a link is either there or not
+                    let done = op.dst.symlink_metadata().is_ok();
+                    journal.set_operation_state(
+                        &op.id,
+                        if done { "done" } else { "failed" },
+                        if done {
+                            None
+                        } else {
+                            Some("recovered: link not present")
+                        },
+                    )?;
+                    continue;
+                }
+                let mut cleaned = true;
                 if let Some(parent) = op.dst.parent() {
                     let partial = parent.join(format!(".mountkeeper-partial-{}", op.id));
                     if partial.symlink_metadata().is_ok() {
-                        remove_tree(&partial);
-                        report.cleaned_partials.push(partial);
+                        cleaned = remove_tree_result(&partial).is_ok();
+                        if cleaned {
+                            report.cleaned_partials.push(partial);
+                        }
                     }
                 }
-                if op.kind == "link" {
-                    // a link is either there or not; nothing to clean in the source
-                } else {
+                if cleaned {
                     journal.set_operation_state(
                         &op.id,
                         "failed",
                         Some("recovered: partial copy removed, source untouched"),
                     )?;
-                }
-            }
-            "set_aside" | "removed" => {
-                if finish_removals && op.dst.symlink_metadata().is_ok() {
-                    if let Some(parent) = op.src.parent() {
-                        let trash = parent.join(format!(".mountkeeper-trash-{}", op.id));
-                        if trash.symlink_metadata().is_ok() {
-                            remove_tree(&trash);
-                        }
-                    }
-                    journal.set_operation_state(&op.id, "done", None)?;
-                    report.finished_removals.push(op.id.clone());
                 } else {
                     report.pending.push(op);
                 }
             }
             "committed" => {
-                // destination committed but source not set aside: source still
-                // exists in place; the user must decide. Report pending.
-                report.pending.push(op);
+                // Destination committed, source not yet set aside. Finishing
+                // is safe only if dst is verified-equal to the live source.
+                let can_finish = finish_removals
+                    && op.src.symlink_metadata().is_ok()
+                    && op.dst.symlink_metadata().is_ok()
+                    && trees_equal(&op.src, &op.dst);
+                if can_finish {
+                    let trash = op
+                        .src
+                        .parent()
+                        .map(|p| p.join(format!(".mountkeeper-trash-{}", op.id)));
+                    match trash {
+                        Some(trash) => {
+                            let done = std::fs::rename(&op.src, &trash).is_ok()
+                                && (!op.link_back
+                                    || std::os::unix::fs::symlink(&op.dst, &op.src).is_ok())
+                                && remove_tree_result(&trash).is_ok();
+                            if done {
+                                journal.set_operation_state(&op.id, "done", None)?;
+                                report.finished_removals.push(op.id.clone());
+                            } else {
+                                report.pending.push(op);
+                            }
+                        }
+                        None => report.pending.push(op),
+                    }
+                } else {
+                    report.pending.push(op);
+                }
+            }
+            "set_aside" | "removed" => {
+                let trash = op
+                    .src
+                    .parent()
+                    .map(|p| p.join(format!(".mountkeeper-trash-{}", op.id)));
+                let src_gone_or_linkback = match std::fs::symlink_metadata(&op.src) {
+                    Ok(md) => {
+                        md.file_type().is_symlink()
+                            && std::fs::read_link(&op.src)
+                                .map(|t| t == op.dst)
+                                .unwrap_or(false)
+                    }
+                    Err(_) => true,
+                };
+                match trash {
+                    Some(trash) if trash.symlink_metadata().is_ok() => {
+                        // Trash holds the only other copy: delete it only if
+                        // the destination verifies equal by content.
+                        let finish = finish_removals
+                            && src_gone_or_linkback
+                            && op.dst.symlink_metadata().is_ok()
+                            && trees_equal(&op.dst, &trash);
+                        if finish {
+                            if op.link_back && op.src.symlink_metadata().is_err() {
+                                let _ = std::os::unix::fs::symlink(&op.dst, &op.src);
+                            }
+                            if remove_tree_result(&trash).is_ok() {
+                                journal.set_operation_state(&op.id, "done", None)?;
+                                report.finished_removals.push(op.id.clone());
+                            } else {
+                                report.pending.push(op);
+                            }
+                        } else {
+                            report.pending.push(op);
+                        }
+                    }
+                    _ => {
+                        // No trash: either already finished, or the crash
+                        // happened before the set-aside rename (source still
+                        // in place, journal ahead of reality). Only mark
+                        // done when the destination exists and the source is
+                        // gone/linked-back.
+                        if op.dst.symlink_metadata().is_ok() && src_gone_or_linkback {
+                            journal.set_operation_state(&op.id, "done", None)?;
+                            report.finished_removals.push(op.id.clone());
+                        } else {
+                            report.pending.push(op);
+                        }
+                    }
+                }
+            }
+            "failed" => {
+                // Surface orphaned set-aside trees (e.g. removal failed).
+                if let Some(parent) = op.src.parent() {
+                    let trash = parent.join(format!(".mountkeeper-trash-{}", op.id));
+                    if trash.symlink_metadata().is_ok() {
+                        report.pending.push(op);
+                    }
+                }
             }
             _ => {}
         }
@@ -860,19 +1079,101 @@ mod tests {
             })
             .unwrap();
         let trash = src_dir.join(format!(".mountkeeper-trash-{id2}"));
-        std::fs::write(&trash, b"data").unwrap();
+        // simulate a crash AFTER the set-aside rename: src is gone, trash holds it
+        std::fs::rename(src_dir.join("real"), &trash).unwrap();
 
         // without finishing: pending, trash kept; partial cleaned
         let r1 = recover(&store, false).unwrap();
-        assert!(!partial.symlink_metadata().is_ok());
+        assert!(partial.symlink_metadata().is_err());
         assert!(trash.symlink_metadata().is_ok());
         assert!(r1.pending.iter().any(|o| o.id == id2));
 
         // with finishing: trash removed, op done, committed copy intact
         let r2 = recover(&store, true).unwrap();
-        assert!(!trash.symlink_metadata().is_ok());
+        assert!(trash.symlink_metadata().is_err());
         assert!(r2.finished_removals.iter().any(|id| id == id2));
         assert_eq!(std::fs::read(&committed).unwrap(), b"data");
+    }
+
+    #[test]
+    fn recover_never_deletes_trash_when_dst_differs() {
+        let td = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open_path(&td.path().join("j.db")).unwrap();
+        let src_dir = td.path().join("s");
+        let dst_dir = td.path().join("d");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        // crash after set-aside: source changed during copy, dst is stale
+        let trash = src_dir.join(".mountkeeper-trash-recX");
+        std::fs::write(&trash, b"NEW-CONTENT").unwrap();
+        let committed = dst_dir.join("out");
+        std::fs::write(&committed, b"OLD-STALE--").unwrap();
+        store
+            .create_operation(&Operation {
+                id: "recX".into(),
+                kind: "move".into(),
+                src: src_dir.join("real"),
+                dst: committed.clone(),
+                link_back: false,
+                state: "set_aside".into(),
+                error: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let r = recover(&store, true).unwrap();
+        assert!(
+            trash.symlink_metadata().is_ok(),
+            "the only good copy must survive recovery"
+        );
+        assert!(r.pending.iter().any(|o| o.id == "recX"));
+        assert!(r.finished_removals.is_empty());
+    }
+
+    #[test]
+    fn same_size_edit_during_move_is_detected_by_hash() {
+        if crate::safety::is_root() {
+            return;
+        }
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("victim.txt");
+        std::fs::write(&src, b"AAAAAAAA").unwrap();
+        let md0 = std::fs::symlink_metadata(&src).unwrap();
+        let ws = td.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let permit = crate::safety::Session::writable_session().permit().unwrap();
+        let all = load_all_mounts().unwrap_or_default();
+        let plan = plan_move(std::slice::from_ref(&src), &ws, &[], &all).unwrap();
+        let mut mutated = false;
+        let res = apply_move_plan(&plan, &permit, None, false, &mut |_p: &MoveProgress| {
+            if !mutated {
+                mutated = true;
+                std::fs::write(&src, b"BBBBBBBB").unwrap();
+                // restore exact mtime (sec+nsec): metadata check alone would pass
+                let times = rustix::fs::Timestamps {
+                    last_access: rustix::fs::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: rustix::fs::UTIME_OMIT,
+                    },
+                    last_modification: rustix::fs::Timespec {
+                        tv_sec: md0.mtime(),
+                        tv_nsec: md0.mtime_nsec() as _,
+                    },
+                };
+                let _ = rustix::fs::utimensat(
+                    rustix::fs::CWD,
+                    &src,
+                    &times,
+                    rustix::fs::AtFlags::empty(),
+                );
+            }
+        });
+        assert!(res.is_err(), "same-size same-mtime edit must be caught");
+        assert_eq!(
+            std::fs::read(&src).unwrap(),
+            b"BBBBBBBB",
+            "source renamed back intact"
+        );
     }
 
     #[test]

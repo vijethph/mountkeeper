@@ -1,0 +1,52 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Builds artifacts on a version tag and smoke-tests them.
+# Publishing (crates.io / PyPI / npm) is NOT enabled here yet: it requires
+# owner-side setup that cannot be committed -- reserve the `mountkeeper`
+# name on all three registries, create the first crates.io API tokens,
+# and configure OIDC trusted publishing per registry. See docs/releasing.md.
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: cargo build --release -p mountkeeper --target ${{ matrix.target }}
+      - run: ./target/${{ matrix.target }}/release/mountkeeper mounts --json
+
+  wheels:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install maturin
+      - run: maturin build --release --interpreter python3.11 --manifest-path bindings/python/Cargo.toml
+
+  node:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: pnpm/action-setup@v4
+      - working-directory: bindings/node
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec napi build --platform --release
+          pnpm exec vitest run

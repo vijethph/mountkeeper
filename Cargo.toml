@@ -19,8 +19,9 @@ repository = "https://github.com/mountkeeper/mountkeeper"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
+# NOTE: pedantic was tried and dropped for v1 (131 style lints, mostly
+# missing-error-doc/must_use noise); `all` stays deny-able via -D warnings.
 all = "warn"
-pedantic = { level = "warn", priority = -1 }
 
 [profile.release]
 lto = "thin"

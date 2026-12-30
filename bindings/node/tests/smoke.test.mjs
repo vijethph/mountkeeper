@@ -1,8 +1,8 @@
-import { describe, it, expect } from "vitest";
-import { discover, scan, planMove } from "../index.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { discover, planMove, scan } from "../index.js";
 
 describe("mountkeeper node binding", () => {
   it("discover returns an array", async () => {
@@ -39,8 +39,10 @@ describe("mountkeeper node binding", () => {
       expect(fs.readFileSync(path.join(ws, "data", "f.txt"), "utf8")).toBe("payload");
       expect(fs.existsSync(src)).toBe(false);
     } finally {
-      if (oldCache === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = oldCache;
-      if (oldState === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = oldState;
+      if (oldCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = oldCache;
+      if (oldState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = oldState;
     }
   });
 });

@@ -178,7 +178,7 @@ trait SortFallback {
 }
 impl SortFallback for Vec<ScanNode> {
     fn sort_by_keykey_fallback(&mut self, key: fn(&ScanNode) -> u64) {
-        self.sort_by(|a, b| key(b).cmp(&key(a)));
+        self.sort_by_key(|b| std::cmp::Reverse(key(b)));
     }
 }
 
@@ -331,48 +331,67 @@ pub fn scan_seeded(
         in_flight: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
     });
-    let workers = config.concurrency.max(1).min(16);
-    for _ in 0..workers {
+    let workers = config.concurrency.clamp(1, 16);
+    fn is_placeholder(path: &Path) -> bool {
+        path.to_string_lossy().starts_with("\u{1}busy-")
+    }
+    for wid in 0..workers {
         let shared = Arc::clone(&shared);
         let lister = Arc::clone(&lister);
         let tx = tx.clone();
         std::thread::spawn(move || {
+            let mut seq: u64 = 0;
             loop {
-                let dir = {
-                    let mut q = shared.queue.lock().unwrap();
-                    match q.pop_front() {
-                        Some(d) => d,
-                        None => {
-                            if shared.stop.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            drop(q);
-                            std::thread::sleep(Duration::from_millis(5));
-                            // exit when queue empty and nobody else is working
-                            if let Ok(q2) = shared.queue.lock() {
-                                if q2.is_empty()
-                                    && shared
-                                        .in_flight
-                                        .lock()
-                                        .map(|f| f.is_empty())
-                                        .unwrap_or(true)
-                                {
-                                    return;
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                };
-                if shared.stop.load(Ordering::SeqCst) {
-                    shared.queue.lock().unwrap().push_front(dir);
-                    return;
-                }
+                seq += 1;
+                // Placeholder registered BEFORE popping, so the collector can
+                // never see "queue empty + nothing in flight" while this
+                // worker is between pop and registration.
+                let token = PathBuf::from(format!("\u{1}busy-{wid}-{seq}"));
                 shared
                     .in_flight
                     .lock()
                     .unwrap()
-                    .push((Instant::now(), dir.clone()));
+                    .push((Instant::now(), token.clone()));
+                let popped = shared.queue.lock().unwrap().pop_front();
+                let dir = match popped {
+                    Some(d) => d,
+                    None => {
+                        shared
+                            .in_flight
+                            .lock()
+                            .unwrap()
+                            .retain(|(_, d)| d != &token);
+                        if shared.stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        let queue_empty = shared.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
+                        let no_real = shared
+                            .in_flight
+                            .lock()
+                            .map(|f| f.iter().all(|(_, d)| is_placeholder(d)))
+                            .unwrap_or(true);
+                        if queue_empty && no_real {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                // convert placeholder into a real in-flight entry
+                {
+                    let mut flight = shared.in_flight.lock().unwrap();
+                    for e in flight.iter_mut() {
+                        if e.1 == token {
+                            e.1 = dir.clone();
+                            break;
+                        }
+                    }
+                }
+                if shared.stop.load(Ordering::SeqCst) {
+                    shared.in_flight.lock().unwrap().retain(|(_, d)| d != &dir);
+                    shared.queue.lock().unwrap().push_front(dir);
+                    return;
+                }
                 let result = list_with_retry(&*lister, &dir);
                 shared.in_flight.lock().unwrap().retain(|(_, d)| d != &dir);
                 if tx.send(WorkerOutput { dir, result }).is_err() {
@@ -416,6 +435,12 @@ pub fn scan_seeded(
     let mut errors: Vec<ScanError> = Vec::new();
     let mut skipped_snapshots: Vec<PathBuf> = Vec::new();
     let mut seen_links: HashSet<(u64, u64)> = HashSet::new();
+    for n in nodes.values() {
+        if n.kind == EntryKind::File && n.ino != 0 && !n.hardlink_dup {
+            seen_links.insert((n.dev, n.ino));
+        }
+    }
+    let mut any_error = false;
     let mut status = ScanStatus::Complete;
     let mut entries_count: u64 = 0;
 
@@ -429,12 +454,12 @@ pub fn scan_seeded(
         // stall check: oldest in-flight call older than the threshold
         {
             let flight = shared.in_flight.lock().unwrap();
-            if let Some((since, _)) = flight.iter().min_by_key(|(t, _)| *t) {
-                if since.elapsed() >= config.stall_threshold {
-                    status = ScanStatus::Stalled;
-                    shared.stop.store(true, Ordering::SeqCst);
-                    break;
-                }
+            if let Some((since, _)) = flight.iter().min_by_key(|(t, _)| *t)
+                && since.elapsed() >= config.stall_threshold
+            {
+                status = ScanStatus::Stalled;
+                shared.stop.store(true, Ordering::SeqCst);
+                break;
             }
         }
         let out = match rx.recv_timeout(Duration::from_millis(20)) {
@@ -468,12 +493,13 @@ pub fn scan_seeded(
                 let mut child_nodes: Vec<ScanNode> = Vec::new();
                 for e in &list {
                     let mut node = ScanNode::from_entry(e);
-                    if e.kind == EntryKind::File && e.nlink > 1 {
-                        if !seen_links.insert((e.dev, e.ino)) {
-                            node.hardlink_dup = true;
-                            node.own_alloc = 0;
-                            node.own_apparent = 0;
-                        }
+                    if e.kind == EntryKind::File
+                        && e.nlink > 1
+                        && !seen_links.insert((e.dev, e.ino))
+                    {
+                        node.hardlink_dup = true;
+                        node.own_alloc = 0;
+                        node.own_apparent = 0;
                     }
                     let is_snapshot = e.name == ".snapshot" || e.name == ".zfs";
                     if e.kind == EntryKind::Dir && is_snapshot && !config.include_snapshots {
@@ -487,7 +513,7 @@ pub fn scan_seeded(
                         && !config
                             .excludes
                             .iter()
-                            .any(|x| x == &e.name.to_string_lossy().as_ref() as &str)
+                            .any(|x| x == e.name.to_string_lossy().as_ref() as &str)
                     {
                         subdirs.push(e.path.clone());
                     }
@@ -510,23 +536,25 @@ pub fn scan_seeded(
             }
             Err(e) => {
                 let kind_str = format!("{:?}", e.kind());
-                if e.kind() != IoErrorKind::NotFound {
+                let is_root_err = out.dir == root;
+                if e.kind() != IoErrorKind::NotFound || is_root_err {
+                    // ENOENT on a non-root path means a vanishing file mid-scan (ignore);
+                    // a missing root is a real failure.
+                    any_error = true;
                     errors.push(ScanError {
                         path: out.dir.clone(),
                         kind: kind_str,
                         message: e.to_string(),
                     });
-                } else {
-                    // ENOENT: file vanished mid-scan, ignore
                 }
                 if let Some(n) = nodes.get_mut(&out.dir) {
                     n.complete = false;
                 }
                 // root disappearing still yields a (empty) report
-                if out.dir == root {
-                    if let Some(n) = nodes.get_mut(&out.dir) {
-                        n.complete = false;
-                    }
+                if out.dir == root
+                    && let Some(n) = nodes.get_mut(&out.dir)
+                {
+                    n.complete = false;
                 }
             }
         }
@@ -537,10 +565,13 @@ pub fn scan_seeded(
     {
         let flight = shared.in_flight.lock().unwrap();
         for (_, d) in flight.iter() {
-            if !frontier.contains(d) {
+            if !is_placeholder(d) && !frontier.contains(d) {
                 frontier.push(d.clone());
             }
         }
+    }
+    if any_error && status == ScanStatus::Complete {
+        status = ScanStatus::Partial;
     }
     // Unvisited dirs keep complete=false from construction; finalize()
     // propagates incompleteness up, so finished subtrees stay exact.
@@ -582,6 +613,35 @@ fn assemble(node: &mut ScanNode, map: &mut HashMap<PathBuf, ScanNode>) {
         taken.push(child);
     }
     node.children = taken;
+}
+
+/// Convenience wrapper emitting the plan's `ScanEvent` stream on a bounded channel.
+pub fn scan_with_events(
+    mount_id: MountId,
+    root: &Path,
+    config: ScanConfig,
+    lister: Arc<dyn DirLister>,
+    events: crossbeam_channel::Sender<ScanEvent>,
+) -> ScanReport {
+    let _ = events.send(ScanEvent::MountStarted(mount_id.clone()));
+    let report = scan(mount_id.clone(), root, config, lister, None);
+    match report.status {
+        ScanStatus::Stalled => {
+            let _ = events.send(ScanEvent::Stalled(mount_id.clone()));
+        }
+        _ => {
+            let _ = events.send(ScanEvent::DirDone {
+                mount: mount_id.clone(),
+                entries: report.entries,
+                bytes: report.total_alloc(),
+            });
+        }
+    }
+    let _ = events.send(ScanEvent::Finished {
+        mount: mount_id.clone(),
+        status: report.status,
+    });
+    report
 }
 
 #[cfg(test)]
@@ -748,7 +808,7 @@ mod tests {
             ScanStatus::Partial | ScanStatus::Complete
         ));
         if r.status == ScanStatus::Partial {
-            assert!(!r.frontier.is_empty() || r.entries >= 0);
+            let _ = r.entries; // frontier content asserted in store resume test
         }
     }
 
@@ -782,6 +842,59 @@ mod tests {
     }
 
     #[test]
+    fn errors_downgrade_complete_to_partial() {
+        // EIO on a subdirectory -> Partial, not Complete
+        let root = PathBuf::from("/data");
+        let mut tree: HashMap<PathBuf, io::Result<Vec<Entry>>> = HashMap::new();
+        tree.insert(
+            root.clone(),
+            Ok(vec![
+                entry(&root, "bad", EntryKind::Dir, 0),
+                entry(&root, "ok", EntryKind::File, 10),
+            ]),
+        );
+        tree.insert(
+            root.join("bad"),
+            Err(io::Error::from_raw_os_error(5)), // EIO
+        );
+        let lister = Arc::new(FakeLister {
+            tree,
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = ScanConfig {
+            concurrency: 1,
+            ..Default::default()
+        };
+        let r = scan(MountId("m".into()), &root, cfg, lister, None);
+        assert_eq!(
+            r.status,
+            ScanStatus::Partial,
+            "errors present: {:?}",
+            r.errors
+        );
+        assert!(!r.errors.is_empty());
+
+        // missing root -> Partial with an error, never a confident Complete/0
+        let cfg = ScanConfig {
+            concurrency: 1,
+            ..Default::default()
+        };
+        let empty = Arc::new(FakeLister {
+            tree: HashMap::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let r = scan(
+            MountId("m".into()),
+            Path::new("/nonexistent-xyz"),
+            cfg,
+            empty,
+            None,
+        );
+        assert_eq!(r.status, ScanStatus::Partial);
+        assert!(!r.errors.is_empty());
+    }
+
+    #[test]
     fn real_tree_matches_manual_total() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("x"), vec![0u8; 10000]).unwrap();
@@ -808,33 +921,4 @@ mod tests {
             + alloc(&dir.path().join("sub/y"));
         assert_eq!(r.total_alloc(), expected);
     }
-}
-
-/// Convenience wrapper emitting the plan's `ScanEvent` stream on a bounded channel.
-pub fn scan_with_events(
-    mount_id: MountId,
-    root: &Path,
-    config: ScanConfig,
-    lister: Arc<dyn DirLister>,
-    events: crossbeam_channel::Sender<ScanEvent>,
-) -> ScanReport {
-    let _ = events.send(ScanEvent::MountStarted(mount_id.clone()));
-    let report = scan(mount_id.clone(), root, config, lister, None);
-    match report.status {
-        ScanStatus::Stalled => {
-            let _ = events.send(ScanEvent::Stalled(mount_id.clone()));
-        }
-        _ => {
-            let _ = events.send(ScanEvent::DirDone {
-                mount: mount_id.clone(),
-                entries: report.entries,
-                bytes: report.total_alloc(),
-            });
-        }
-    }
-    let _ = events.send(ScanEvent::Finished {
-        mount: mount_id.clone(),
-        status: report.status,
-    });
-    report
 }

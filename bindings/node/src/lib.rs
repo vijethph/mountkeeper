@@ -11,7 +11,9 @@ use napi_derive::napi;
 use mountkeeper_core::actions::{LinkPlan, MovePlan};
 use mountkeeper_core::error::Error as CoreError;
 use mountkeeper_core::mounts::{LinuxMountProvider, MountProvider};
-use mountkeeper_core::scan::{EntryKind, RealDirLister, ScanConfig, ScanNode, ScanReport, ScanStatus};
+use mountkeeper_core::scan::{
+    EntryKind, RealDirLister, ScanConfig, ScanNode, ScanReport, ScanStatus,
+};
 use mountkeeper_core::{MountId, Session};
 
 fn map_err(e: CoreError) -> napi::Error {
@@ -131,8 +133,12 @@ pub async fn scan(path: String, options: Option<ScanOptions>) -> Result<ScanRepo
     let root = PathBuf::from(path.clone());
     let report = spawn_blocking(move || {
         let id = MountId(root.to_string_lossy().into_owned());
+        let boundaries = mountkeeper_core::mounts::load_all_mounts()
+            .map(|all| mountkeeper_core::mounts::boundary_points(&root, &all))
+            .unwrap_or_default();
         let cfg = ScanConfig {
             timeout: std::time::Duration::from_secs_f64((timeout_ms / 1000.0).max(0.0)),
+            boundaries,
             ..Default::default()
         };
         mountkeeper_core::scan::scan(id, &root, cfg, Arc::new(RealDirLister), None)
@@ -169,27 +175,37 @@ impl Plan {
     #[napi(getter)]
     pub fn operations(&self) -> Vec<PlanItemJs> {
         let items: Vec<(PathBuf, PathBuf)> = match (&self.link, &self.mv) {
-            (Some(p), _) => p.items.iter().map(|i| (i.src.clone(), i.dst.clone())).collect(),
-            (_, Some(p)) => p.items.iter().map(|i| (i.src.clone(), i.dst.clone())).collect(),
+            (Some(p), _) => p
+                .items
+                .iter()
+                .map(|i| (i.src.clone(), i.dst.clone()))
+                .collect(),
+            (_, Some(p)) => p
+                .items
+                .iter()
+                .map(|i| (i.src.clone(), i.dst.clone()))
+                .collect(),
             _ => Vec::new(),
         };
         items
             .into_iter()
-            .map(|(src, dst)| PlanItemJs { src: path_value(&src), dst: path_value(&dst) })
+            .map(|(src, dst)| PlanItemJs {
+                src: path_value(&src),
+                dst: path_value(&dst),
+            })
             .collect()
     }
 
     #[napi]
     pub async fn apply(&self, link_back: Option<bool>) -> Result<Vec<String>> {
-        let permit = Session::writable_session()
-            .permit()
-            .map_err(map_err)?;
+        let permit = Session::writable_session().permit().map_err(map_err)?;
         let link_back = link_back.unwrap_or(false);
         if let Some(plan) = &self.link {
             let plan = plan.clone();
             let ids = spawn_blocking(move || -> std::result::Result<Vec<String>, String> {
                 let journal = mountkeeper_bin::cli::open_journal().map_err(|e| e.to_string())?;
-                mountkeeper_core::actions::apply_link(&plan, &permit, journal.as_ref()).map_err(|e| e.to_string())
+                mountkeeper_core::actions::apply_link(&plan, &permit, journal.as_ref())
+                    .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| join_err_to_napi(&e.to_string()))?
@@ -199,15 +215,24 @@ impl Plan {
             let plan = plan.clone();
             let ids = spawn_blocking(move || -> std::result::Result<Vec<String>, String> {
                 let journal = mountkeeper_bin::cli::open_journal().map_err(|e| e.to_string())?;
-                mountkeeper_core::actions::apply_move_plan(&plan, &permit, journal.as_ref(), link_back, &mut |_| {})
-                    .map_err(|e| e.to_string())
+                mountkeeper_core::actions::apply_move_plan(
+                    &plan,
+                    &permit,
+                    journal.as_ref(),
+                    link_back,
+                    &mut |_| {},
+                )
+                .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| join_err_to_napi(&e.to_string()))?
             .map_err(|e| napi::Error::new(Status::GenericFailure, e))?;
             Ok(ids)
         } else {
-            Err(napi::Error::new(Status::GenericFailure, "[refused] empty plan"))
+            Err(napi::Error::new(
+                Status::GenericFailure,
+                "[refused] empty plan",
+            ))
         }
     }
 }
@@ -217,13 +242,16 @@ pub async fn plan_link(sources: Vec<String>, workspace: String) -> Result<Plan> 
     let srcs: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
     let ws = PathBuf::from(workspace);
     let plan = spawn_blocking(move || {
-        let mounts = LinuxMountProvider::new().discover().unwrap_or_default();
+        let mounts = LinuxMountProvider::new().discover()?;
         mountkeeper_core::actions::plan_link(&srcs, &ws, &mounts)
     })
     .await
     .map_err(|e| join_err_to_napi(&e.to_string()))?
     .map_err(map_err)?;
-    Ok(Plan { link: Some(plan), mv: None })
+    Ok(Plan {
+        link: Some(plan),
+        mv: None,
+    })
 }
 
 #[napi]
@@ -231,14 +259,17 @@ pub async fn plan_move(sources: Vec<String>, workspace: String) -> Result<Plan> 
     let srcs: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
     let ws = PathBuf::from(workspace);
     let plan = spawn_blocking(move || {
-        let mounts = LinuxMountProvider::new().discover().unwrap_or_default();
-        let all = mountkeeper_core::mounts::load_all_mounts().unwrap_or_default();
+        let mounts = LinuxMountProvider::new().discover()?;
+        let all = mountkeeper_core::mounts::load_all_mounts()?;
         mountkeeper_core::actions::plan_move(&srcs, &ws, &mounts, &all)
     })
     .await
     .map_err(|e| join_err_to_napi(&e.to_string()))?
     .map_err(map_err)?;
-    Ok(Plan { link: None, mv: Some(plan) })
+    Ok(Plan {
+        link: None,
+        mv: Some(plan),
+    })
 }
 
 #[napi]

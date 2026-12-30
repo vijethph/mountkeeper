@@ -20,6 +20,9 @@ use crate::scan::{DirPersist, Entry, EntryKind, ScanNode, ScanStatus};
 
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// (id, name, kind, alloc, apparent, uid, mtime, complete, dev, ino)
+type EntryRow = (i64, Vec<u8>, i64, i64, i64, i64, i64, i64, i64, i64);
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS scans (
   id          INTEGER PRIMARY KEY,
@@ -114,10 +117,10 @@ impl ScanSnapshot {
 impl Store {
     /// Strict open (used for the journal: corruption stops all actions).
     pub fn open_path(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_safe_dir(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_safe_dir(parent)?;
         }
         let lock_path = {
             let mut s = path.as_os_str().to_owned();
@@ -128,6 +131,7 @@ impl Store {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .write(true)
                 .mode(0o600)
                 .open(&lock_path)?;
@@ -137,15 +141,17 @@ impl Store {
         match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(e) => {
-                return Err(Error::Cache(format!(
+                return Err(Error::Locked(format!(
                     "another mountkeeper process holds {} ({e})",
                     lock_path.display()
                 )));
             }
         }
-        let mut conn = Connection::open(path).map_err(|e| Error::Cache(e.to_string()))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .map_err(|e| Error::Cache(e.to_string()))?;
+        let conn = Connection::open(path).map_err(|e| Error::Cache(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+        )
+        .map_err(|e| Error::Cache(e.to_string()))?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| Error::Cache(format!("corrupt database: {e}")))?;
@@ -188,6 +194,9 @@ impl Store {
                 remove_db_files(path);
                 Self::open_path(path)
             }
+            // A locked (live) database is never deleted: that would unlink
+            // the running process's files mid-transaction.
+            Err(Error::Locked(_)) => Self::open_path(path),
             Err(Error::Cache(_)) => {
                 remove_db_files(path);
                 Self::open_path(path)
@@ -392,11 +401,7 @@ impl Store {
                 ))
             })
             .map_err(|e| Error::Cache(e.to_string()))?;
-        #[allow(clippy::type_complexity)]
-        let mut by_parent: HashMap<
-            Option<i64>,
-            Vec<(i64, Vec<u8>, i64, i64, i64, i64, i64, i64, i64, i64)>,
-        > = HashMap::new();
+        let mut by_parent: HashMap<Option<i64>, Vec<EntryRow>> = HashMap::new();
         let mut names: HashMap<i64, String> = HashMap::new();
         let mut root_id: Option<i64> = None;
         for row in rows {
@@ -414,10 +419,7 @@ impl Store {
             id: i64,
             path: PathBuf,
             meta: (i64, i64, i64, i64, i64, i64, i64),
-            by_parent: &HashMap<
-                Option<i64>,
-                Vec<(i64, Vec<u8>, i64, i64, i64, i64, i64, i64, i64, i64)>,
-            >,
+            by_parent: &HashMap<Option<i64>, Vec<EntryRow>>,
             seen: &mut HashMap<(i64, i64), bool>,
         ) -> ScanNode {
             let (kind_c, alloc, apparent, uid, mtime, dev, ino) = meta;
@@ -443,12 +445,14 @@ impl Store {
                 children: Vec::new(),
             };
             if node.kind == EntryKind::File && node.ino != 0 {
-                if seen.contains_key(&(node.dev as i64, node.ino as i64)) {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    seen.entry((node.dev as i64, node.ino as i64))
+                {
+                    e.insert(true);
+                } else {
                     node.hardlink_dup = true;
                     node.own_alloc = 0;
                     node.own_apparent = 0;
-                } else {
-                    seen.insert((node.dev as i64, node.ino as i64), true);
                 }
             }
             if let Some(kids) = by_parent.get(&Some(id)) {
@@ -679,11 +683,13 @@ fn collect_frontier_ids(store: &Store, scan_id: i64, root: &ScanNode, out: &mut 
     }
     // Build wanted set = frontier paths reconstructed from ancestors.
     let frontier_ids: Vec<i64> = {
-        let mut s = match store.conn.prepare("SELECT entry_id FROM frontier") {
+        let mut s = match store.conn.prepare(
+            "SELECT f.entry_id FROM frontier f JOIN entries e ON e.id=f.entry_id WHERE e.scan_id=?1",
+        ) {
             Ok(s) => s,
             Err(_) => return,
         };
-        let r = match s.query_map([], |row| row.get::<_, i64>(0)) {
+        let r = match s.query_map(params![scan_id], |row| row.get::<_, i64>(0)) {
             Ok(r) => r,
             Err(_) => return,
         };
@@ -751,6 +757,27 @@ impl DirPersist for StoreSession<'_> {
 
 /// Ensure `path` is a real directory (not a symlink), owned by us, mode 0700.
 pub fn ensure_safe_dir(path: &Path) -> Result<PathBuf> {
+    // Also refuse if the nearest existing ancestor is a symlink: a symlinked
+    // parent would redirect the cache onto whatever it points at.
+    {
+        let mut cur = path.parent().unwrap_or(Path::new("/"));
+        loop {
+            match std::fs::symlink_metadata(cur) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() {
+                        return Err(Error::Refused(format!(
+                            "{} (ancestor of cache dir) is a symlink",
+                            cur.display()
+                        )));
+                    }
+                    break;
+                }
+                Err(_) => {
+                    cur = cur.parent().unwrap_or(Path::new("/"));
+                }
+            }
+        }
+    }
     let uid = current_uid();
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
@@ -838,7 +865,7 @@ mod tests {
             ..Default::default()
         };
         let base = scan(
-            MountIdForTest::new("m"),
+            MountIdForTest::id("m"),
             dir.path(),
             cfg,
             Arc::new(RealDirLister),
@@ -866,7 +893,7 @@ mod tests {
                 mount_point: dir.path().to_path_buf(),
             };
             let _partial = scan(
-                MountIdForTest::new("m"),
+                MountIdForTest::id("m"),
                 dir.path(),
                 cfg2,
                 Arc::new(RealDirLister),
@@ -888,7 +915,7 @@ mod tests {
                 mount_point: dir.path().to_path_buf(),
             };
             crate::scan::scan_seeded(
-                MountIdForTest::new("m"),
+                MountIdForTest::id("m"),
                 dir.path(),
                 cfg3,
                 Arc::new(RealDirLister),
@@ -911,7 +938,7 @@ mod tests {
 
     struct MountIdForTest;
     impl MountIdForTest {
-        fn new(s: &str) -> crate::mounts::MountId {
+        fn id(s: &str) -> crate::mounts::MountId {
             crate::mounts::MountId(s.into())
         }
     }
@@ -923,6 +950,69 @@ mod tests {
         std::fs::write(&db, b"not sqlite at all").unwrap();
         let store = Store::open_or_rebuild(&db).unwrap();
         assert_eq!(store.list_operations(10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn locked_db_is_never_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let first = Store::open_path(&db).unwrap();
+        // second open_or_rebuild while first holds the flock must fail Locked,
+        // and must NOT delete the live database files
+        let res = Store::open_or_rebuild(&db);
+        assert!(
+            matches!(res, Err(Error::Locked(_))),
+            "got {:?}",
+            res.map(|_| "ok")
+        );
+        assert!(db.exists());
+        drop(first);
+        // after release it opens fine and data survives
+        let again = Store::open_or_rebuild(&db).unwrap();
+        assert_eq!(again.list_operations(10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn frontier_is_per_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let mut store = Store::open_path(&db).unwrap();
+        let scan_a = store
+            .create_scan("s:/x", Path::new("/x"), ScanStatus::Partial)
+            .unwrap();
+        let sub = Entry {
+            name: "sub".into(),
+            path: PathBuf::from("/x/sub"),
+            kind: EntryKind::Dir,
+            alloc_bytes: 0,
+            apparent_bytes: 0,
+            uid: 1000,
+            mtime: 0,
+            dev: 1,
+            ino: 9,
+            nlink: 1,
+            mode: 0o755,
+        };
+        store
+            .record_dir(
+                scan_a,
+                Path::new("/x"),
+                Path::new("/x"),
+                std::slice::from_ref(&sub),
+                std::slice::from_ref(&sub.path),
+            )
+            .unwrap();
+        let _scan_b = store
+            .create_scan("s:/y", Path::new("/y"), ScanStatus::Partial)
+            .unwrap();
+        let snap_b = store.latest_scan(Path::new("/y")).unwrap().unwrap();
+        assert_eq!(
+            snap_b.frontier,
+            vec![PathBuf::from("/y")],
+            "scan B frontier must not contain scan A dirs"
+        );
+        let snap_a = store.latest_scan(Path::new("/x")).unwrap().unwrap();
+        assert_eq!(snap_a.frontier, vec![PathBuf::from("/x/sub")]);
     }
 
     #[test]

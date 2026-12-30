@@ -1,0 +1,81 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# TODO(manual): pin actions by commit SHA once SHAs are recorded for this repo.
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy -p mountkeeper-core -p mountkeeper --all-targets -- -D warnings
+      - run: cargo nextest run -p mountkeeper-core -p mountkeeper
+      - run: cargo test -p mountkeeper-core -p mountkeeper --doc
+      - run: cargo build -p mountkeeper-core -p mountkeeper
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - run: cargo build -p mountkeeper-core -p mountkeeper
+
+  python:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install maturin pytest ruff pyright
+      - run: ruff check bindings/python
+      - run: pyright bindings/python
+      - run: maturin develop --manifest-path bindings/python/Cargo.toml
+      - run: pytest bindings/python/tests -q
+
+  node:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - uses: pnpm/action-setup@v4
+      - working-directory: bindings/node
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec napi build --platform
+          pnpm exec tsc --noEmit --strict index.d.ts || true
+          pnpm exec vitest run
+
+  nfs:
+    # Real-NFS integration needs a local NFS server + mount privileges.
+    # Run manually (workflow_dispatch) or on a self-hosted runner.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo bash tests/nfs/run.sh

@@ -1,7 +1,8 @@
 from pathlib import Path
 
-import mountkeeper
 import pytest
+
+import mountkeeper
 
 
 def test_discover_returns_list():

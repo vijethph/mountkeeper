@@ -55,7 +55,17 @@ impl WritePermit {
 /// terminal escape sequences.
 pub fn sanitize_display_name(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            // C0/C1 controls plus Unicode format/bidi controls that can spoof
+            // terminal output (bidi overrides, zero-width, BOM).
+            let cp = c as u32;
+            let spoofy = c.is_control()
+                || (0x202A..=0x202E).contains(&cp)
+                || (0x2066..=0x2069).contains(&cp)
+                || (0x200B..=0x200F).contains(&cp)
+                || (0xFEFF..=0xFEFF).contains(&cp);
+            if spoofy { '?' } else { c }
+        })
         .collect()
 }
 

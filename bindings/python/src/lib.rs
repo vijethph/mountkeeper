@@ -23,14 +23,26 @@ create_exception!(mountkeeper, PartialError, MountkeeperError);
 fn to_pyerr(py: Python<'_>, err: &CoreError) -> PyErr {
     let code = err.code();
     let e = match err {
-        CoreError::Refused(_) | CoreError::RootRefused | CoreError::ReadOnly | CoreError::AlreadyExists(_) => {
-            PyErr::new::<RefusedError, _>(err.to_string())
-        }
+        CoreError::Refused(_)
+        | CoreError::RootRefused
+        | CoreError::ReadOnly
+        | CoreError::AlreadyExists(_) => PyErr::new::<RefusedError, _>(err.to_string()),
         CoreError::Stalled(_) => PyErr::new::<StalledError, _>(err.to_string()),
         CoreError::Partial(_) => PyErr::new::<PartialError, _>(err.to_string()),
         _ => PyErr::new::<MountkeeperError, _>(err.to_string()),
     };
     let _ = e.value(py).setattr("code", code);
+    e
+}
+
+fn err_with_code(py: Python<'_>, code: &str, msg: String) -> PyErr {
+    let e = match code {
+        "refused" | "already_exists" => PyErr::new::<RefusedError, _>(msg),
+        "stalled" => PyErr::new::<StalledError, _>(msg),
+        "partial" => PyErr::new::<PartialError, _>(msg),
+        _ => PyErr::new::<MountkeeperError, _>(msg),
+    };
+    let _ = e.value(py).setattr("code", code.to_string());
     e
 }
 
@@ -113,7 +125,12 @@ impl PyEntry {
     }
     #[getter]
     fn children(&self) -> Vec<PyEntry> {
-        self.inner.children.iter().cloned().map(|c| PyEntry { inner: c }).collect()
+        self.inner
+            .children
+            .iter()
+            .cloned()
+            .map(|c| PyEntry { inner: c })
+            .collect()
     }
 }
 
@@ -145,11 +162,17 @@ impl PyReport {
     }
     #[getter]
     fn root(&self) -> PyEntry {
-        PyEntry { inner: self.inner.root.clone() }
+        PyEntry {
+            inner: self.inner.root.clone(),
+        }
     }
     #[getter]
     fn errors(&self) -> Vec<String> {
-        self.inner.errors.iter().map(|e| format!("{}: {}", e.path.display(), e.kind)).collect()
+        self.inner
+            .errors
+            .iter()
+            .map(|e| format!("{}: {}", e.path.display(), e.kind))
+            .collect()
     }
 }
 
@@ -171,8 +194,16 @@ impl PyPlan {
     #[getter]
     fn operations(&self) -> Vec<(PathBuf, PathBuf)> {
         match (&self.link, &self.mv) {
-            (Some(p), _) => p.items.iter().map(|i| (i.src.clone(), i.dst.clone())).collect(),
-            (_, Some(p)) => p.items.iter().map(|i| (i.src.clone(), i.dst.clone())).collect(),
+            (Some(p), _) => p
+                .items
+                .iter()
+                .map(|i| (i.src.clone(), i.dst.clone()))
+                .collect(),
+            (_, Some(p)) => p
+                .items
+                .iter()
+                .map(|i| (i.src.clone(), i.dst.clone()))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -192,15 +223,22 @@ impl PyPlan {
             let plan = plan.clone();
             Python::detach(py, move || -> Result<Vec<String>, String> {
                 let journal = mountkeeper_bin::cli::open_journal().map_err(|e| e.to_string())?;
-                mountkeeper_core::actions::apply_link(&plan, &permit, journal.as_ref()).map_err(|e| e.to_string())
+                mountkeeper_core::actions::apply_link(&plan, &permit, journal.as_ref())
+                    .map_err(|e| e.to_string())
             })
             .map_err(|e| PyErr::new::<MountkeeperError, _>(e))
         } else if let Some(plan) = &self.mv {
             let plan = plan.clone();
             Python::detach(py, move || -> Result<Vec<String>, String> {
                 let journal = mountkeeper_bin::cli::open_journal().map_err(|e| e.to_string())?;
-                mountkeeper_core::actions::apply_move_plan(&plan, &permit, journal.as_ref(), link_back, &mut |_| {})
-                    .map_err(|e| e.to_string())
+                mountkeeper_core::actions::apply_move_plan(
+                    &plan,
+                    &permit,
+                    journal.as_ref(),
+                    link_back,
+                    &mut |_| {},
+                )
+                .map_err(|e| e.to_string())
             })
             .map_err(|e| PyErr::new::<MountkeeperError, _>(e))
         } else {
@@ -211,7 +249,8 @@ impl PyPlan {
 
 #[pyfunction]
 fn discover(py: Python<'_>) -> PyCoreResult<Vec<PyMount>> {
-    let mounts = Python::detach(py, || LinuxMountProvider::new().discover()).map_err(|e| to_pyerr(py, &e))?;
+    let mounts = Python::detach(py, || LinuxMountProvider::new().discover())
+        .map_err(|e| to_pyerr(py, &e))?;
     Ok(mounts.into_iter().map(|m| PyMount { inner: m }).collect())
 }
 
@@ -221,8 +260,12 @@ fn scan(py: Python<'_>, path: PathBuf, timeout: f64) -> PyCoreResult<PyReport> {
     let root = path.clone();
     let id = MountId(path.to_string_lossy().into_owned());
     let report = Python::detach(py, move || {
+        let boundaries = mountkeeper_core::mounts::load_all_mounts()
+            .map(|all| mountkeeper_core::mounts::boundary_points(&root, &all))
+            .unwrap_or_default();
         let cfg = ScanConfig {
             timeout: std::time::Duration::from_secs_f64(timeout.max(0.0)),
+            boundaries,
             ..Default::default()
         };
         mountkeeper_core::scan::scan(id, &root, cfg, Arc::new(RealDirLister), None)
@@ -230,12 +273,17 @@ fn scan(py: Python<'_>, path: PathBuf, timeout: f64) -> PyCoreResult<PyReport> {
     Ok(PyReport { inner: report })
 }
 
-
 #[pyfunction(name = "plan_link")]
 fn plan_link_py(py: Python<'_>, sources: Vec<PathBuf>, workspace: PathBuf) -> PyCoreResult<PyPlan> {
-    let mounts = Python::detach(py, || LinuxMountProvider::new().discover().unwrap_or_default());
-    let plan = mountkeeper_core::actions::plan_link(&sources, &workspace, &mounts).map_err(|e| to_pyerr(py, &e))?;
-    Ok(PyPlan { link: Some(plan), mv: None })
+    let mounts = Python::detach(py, || {
+        LinuxMountProvider::new().discover().unwrap_or_default()
+    });
+    let plan = mountkeeper_core::actions::plan_link(&sources, &workspace, &mounts)
+        .map_err(|e| to_pyerr(py, &e))?;
+    Ok(PyPlan {
+        link: Some(plan),
+        mv: None,
+    })
 }
 
 #[pyfunction(name = "plan_move")]
@@ -246,8 +294,12 @@ fn plan_move_py(py: Python<'_>, sources: Vec<PathBuf>, workspace: PathBuf) -> Py
             mountkeeper_core::mounts::load_all_mounts().unwrap_or_default(),
         )
     });
-    let plan = mountkeeper_core::actions::plan_move(&sources, &workspace, &mounts, &all).map_err(|e| to_pyerr(py, &e))?;
-    Ok(PyPlan { link: None, mv: Some(plan) })
+    let plan = mountkeeper_core::actions::plan_move(&sources, &workspace, &mounts, &all)
+        .map_err(|e| to_pyerr(py, &e))?;
+    Ok(PyPlan {
+        link: None,
+        mv: Some(plan),
+    })
 }
 
 #[pyfunction]

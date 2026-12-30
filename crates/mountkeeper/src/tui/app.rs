@@ -351,14 +351,14 @@ impl App {
                     }
                 }
                 Screen::Browser => {
-                    if let Some(node) = self.selected_entry().cloned() {
-                        if node.kind == EntryKind::Dir {
-                            let max = self.visible_len().saturating_sub(1);
-                            if let Some(f) = self.frames.last_mut() {
-                                f.cursor = f.cursor.min(max);
-                            }
-                            self.frames.push(Frame { node, cursor: 0 });
+                    if let Some(node) = self.selected_entry().cloned()
+                        && node.kind == EntryKind::Dir
+                    {
+                        let max = self.visible_len().saturating_sub(1);
+                        if let Some(f) = self.frames.last_mut() {
+                            f.cursor = f.cursor.min(max);
                         }
+                        self.frames.push(Frame { node, cursor: 0 });
                     }
                 }
                 _ => {}
@@ -436,12 +436,24 @@ impl App {
                     self.status_msg = "select an item first (space)".into();
                     return;
                 }
+                let total_bytes: u64 = {
+                    let mut t = 0u64;
+                    let paths = self.action_items();
+                    if let Some(frame) = self.frames.last() {
+                        for c in &frame.node.children {
+                            if paths.contains(&c.path) {
+                                t += c.total_alloc;
+                            }
+                        }
+                    }
+                    t
+                };
                 self.confirm = Some(ConfirmState {
                     kind,
                     items,
                     workspace: self.workspace.clone(),
                     typed: String::new(),
-                    large: false,
+                    large: total_bytes >= mountkeeper_core::actions::LARGE_MOVE_BYTES,
                     warnings: vec![],
                     plan_summary: Vec::new(),
                 });

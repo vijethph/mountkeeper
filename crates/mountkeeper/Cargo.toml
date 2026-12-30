@@ -8,7 +8,7 @@ repository.workspace = true
 description = "CLI/TUI for mountkeeper: find NFS mounts, rank space use, link or move files locally"
 
 [dependencies]
-mountkeeper-core = { path = "../mountkeeper-core" }
+mountkeeper-core = { version = "0.1.0", path = "../mountkeeper-core" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 ratatui = "0.30"

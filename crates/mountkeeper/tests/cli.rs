@@ -114,6 +114,71 @@ fn move_dry_run_then_apply_then_history() {
 }
 
 #[test]
+fn scan_resume_does_not_poison_cache() {
+    let td = tempfile::tempdir().unwrap();
+    let tree = td.path().join("tree");
+    for i in 0..120 {
+        let d = tree.join(format!("d{i}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), vec![0u8; 2048]).unwrap();
+    }
+    let cache = td.path().join("cache");
+    let state = td.path().join("state");
+    // interrupted first run (tiny budget), then resume to completion
+    let out = run(
+        &[
+            "--concurrency",
+            "1",
+            "scan",
+            tree.to_str().unwrap(),
+            "--timeout",
+            "1ms",
+            "--json",
+        ],
+        &cache,
+        &state,
+    );
+    let v1: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).unwrap_or(serde_json::json!({}));
+    let resumed_already = v1.get("status").and_then(|s| s.as_str()) == Some("complete");
+
+    let out = run(
+        &[
+            "--concurrency",
+            "2",
+            "scan",
+            tree.to_str().unwrap(),
+            "--timeout",
+            "30s",
+            "--json",
+            "--resume",
+        ],
+        &cache,
+        &state,
+    );
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["status"], "complete");
+    let total = v["total_alloc"].as_u64().unwrap();
+    assert!(total > 0);
+
+    // The persisted cache must agree: resuming into a NEW scan row used to
+    // store an empty "complete" tree. Open the cache DB directly.
+    let store = mountkeeper_core::store::Store::open_or_rebuild(
+        &cache.join("mountkeeper").join("cache.db"),
+    )
+    .unwrap();
+    let snap = store.latest_scan(&tree).unwrap().expect("cached scan");
+    assert_eq!(snap.status, mountkeeper_core::scan::ScanStatus::Complete);
+    let _ = resumed_already;
+    assert_eq!(
+        snap.root.total_alloc, total,
+        "cached totals must match the resumed scan"
+    );
+    assert!(!snap.root.children.is_empty());
+}
+
+#[test]
 fn completions_smoke() {
     let td = tempfile::tempdir().unwrap();
     let out = run(&["completions", "bash"], td.path(), td.path());

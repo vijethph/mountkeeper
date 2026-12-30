@@ -81,7 +81,9 @@ impl Default for LinuxMountProvider {
 }
 impl MountProvider for LinuxMountProvider {
     fn discover(&self) -> Result<Vec<Mount>> {
-        let content = std::fs::read_to_string(&self.mountinfo_path)?;
+        // Lossy: one non-UTF8 path must not break the whole listing.
+        let bytes = std::fs::read(&self.mountinfo_path)?;
+        let content = String::from_utf8_lossy(&bytes);
         let all = parse_mountinfo(&content)?;
         Ok(nfs_mounts(&all))
     }
@@ -94,7 +96,9 @@ pub fn decode_octal(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && i + 3 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 4], 8) {
+            let d = [b[i + 1], b[i + 2], b[i + 3]];
+            if d.iter().all(|c| (b'0'..=b'7').contains(c)) {
+                let v = (d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0');
                 out.push(v);
                 i += 4;
                 continue;
@@ -144,10 +148,10 @@ pub fn parse_mountinfo(content: &str) -> Result<Vec<MountInfo>> {
 
 /// Split an NFS source into (server, export): `[::1]:/exp` and `nas01:/exp` both work.
 pub fn split_nfs_source(source: &str) -> (String, PathBuf) {
-    if let Some(rest) = source.strip_prefix('[') {
-        if let Some(end) = rest.find("]:") {
-            return (rest[..end].to_string(), PathBuf::from(&rest[end + 2..]));
-        }
+    if let Some(rest) = source.strip_prefix('[')
+        && let Some(end) = rest.find("]:")
+    {
+        return (rest[..end].to_string(), PathBuf::from(&rest[end + 2..]));
     }
     if let Some(idx) = source.find(":/") {
         (source[..idx].to_string(), PathBuf::from(&source[idx + 1..]))
@@ -186,15 +190,16 @@ pub fn nfs_mounts(all: &[MountInfo]) -> Vec<Mount> {
             device: m.device.clone(),
             fs_type: m.fs_type.clone(),
             version,
-            hard: opts.iter().any(|o| *o == "hard"),
-            read_only: opts.iter().any(|o| *o == "ro"),
+            hard: opts.contains(&"hard"),
+            read_only: opts.contains(&"ro"),
         });
     }
     out
 }
 
 pub fn load_all_mounts() -> Result<Vec<MountInfo>> {
-    parse_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo")?)
+    let bytes = std::fs::read("/proc/self/mountinfo")?;
+    parse_mountinfo(&String::from_utf8_lossy(&bytes))
 }
 pub fn load_mounts() -> Result<Vec<Mount>> {
     Ok(nfs_mounts(&load_all_mounts()?))
@@ -203,6 +208,30 @@ pub fn load_mounts() -> Result<Vec<Mount>> {
 /// Lexical containment: `path` equals or sits under `base`. No filesystem access.
 pub fn is_under(path: &Path, base: &Path) -> bool {
     path == base || path.starts_with(base)
+}
+
+/// Canonicalize the longest existing prefix of `path` (resolving symlinks
+/// there) and append the remainder lexically. For locality/containment
+/// checks on paths that may not exist yet (e.g. a workspace-to-be).
+pub fn canonicalish(path: &Path) -> PathBuf {
+    let mut cur: &Path = path;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            let mut out = c;
+            for comp in rest.iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        match cur.file_name() {
+            Some(name) => {
+                rest.push(name.to_owned());
+                cur = cur.parent().unwrap_or(Path::new("/"));
+            }
+            None => return path.to_path_buf(),
+        }
+    }
 }
 
 /// True if `path` is under any NFS mount point (from the mount table only).

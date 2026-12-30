@@ -103,11 +103,11 @@ pub fn run(cli: &Cli, cfg: &Config) -> i32 {
         match event::poll(timeout) {
             Ok(true) => match event::read() {
                 Ok(CrosstermEvent::Key(key)) => {
-                    if key.kind == event::KeyEventKind::Press {
-                        if let Some(k) = keys::from_crossterm(key.code) {
-                            let effs = app.update(Event::Key(k));
-                            execute_effects(effs, &mut app, cli, cfg, &tx);
-                        }
+                    if key.kind == event::KeyEventKind::Press
+                        && let Some(k) = keys::from_crossterm(key.code)
+                    {
+                        let effs = app.update(Event::Key(k));
+                        execute_effects(effs, &mut app, cli, cfg, &tx);
                     }
                 }
                 Ok(_) => {}
@@ -136,25 +136,34 @@ fn execute_effects(
                 let source = mount.source();
                 let concurrency = cli.concurrency.or(cfg.concurrency).unwrap_or(4);
                 let excludes = cfg.exclude.clone();
+                let no_cache = cli.no_cache;
+                let refresh = cli.refresh;
+                let timeout_secs = cfg.timeout_secs.unwrap_or(30);
                 std::thread::spawn(move || {
-                    let report = run_scan_thread(
+                    let report = run_scan_thread(ScanThreadArgs {
                         root,
                         mount_id,
                         source,
                         concurrency,
                         excludes,
                         resume,
-                        tx2.clone(),
-                    );
+                        no_cache,
+                        refresh,
+                        timeout_secs,
+                    });
                     let _ = tx2.send(Event::ScanFinished(Box::new(report)));
                 });
             }
             Effect::Link { items, workspace } => {
-                let (msg, ok) = do_link(&items, &workspace, app.scan_only);
-                let _ = tx.send(if ok {
-                    Event::ActionDone(msg)
-                } else {
-                    Event::ActionFailed(msg)
+                let tx2 = tx.clone();
+                let scan_only = app.scan_only;
+                std::thread::spawn(move || {
+                    let (msg, ok) = do_link(&items, &workspace, scan_only);
+                    let _ = tx2.send(if ok {
+                        Event::ActionDone(msg)
+                    } else {
+                        Event::ActionFailed(msg)
+                    });
                 });
             }
             Effect::Move {
@@ -162,11 +171,15 @@ fn execute_effects(
                 workspace,
                 link_back,
             } => {
-                let (msg, ok) = do_move(&items, &workspace, app.scan_only, link_back);
-                let _ = tx.send(if ok {
-                    Event::ActionDone(msg)
-                } else {
-                    Event::ActionFailed(msg)
+                let tx2 = tx.clone();
+                let scan_only = app.scan_only;
+                std::thread::spawn(move || {
+                    let (msg, ok) = do_move(&items, &workspace, scan_only, link_back);
+                    let _ = tx2.send(if ok {
+                        Event::ActionDone(msg)
+                    } else {
+                        Event::ActionFailed(msg)
+                    });
                 });
             }
             Effect::LoadHistory => {
@@ -181,35 +194,55 @@ fn execute_effects(
     }
 }
 
-fn run_scan_thread(
+struct ScanThreadArgs {
     root: PathBuf,
     mount_id: MountId,
     source: String,
     concurrency: usize,
     excludes: Vec<String>,
     resume: bool,
-    _tx: crossbeam_channel::Sender<Event>,
-) -> mountkeeper_core::scan::ScanReport {
+    no_cache: bool,
+    refresh: bool,
+    timeout_secs: u64,
+}
+
+fn run_scan_thread(args: ScanThreadArgs) -> mountkeeper_core::scan::ScanReport {
+    let ScanThreadArgs {
+        root,
+        mount_id,
+        source,
+        concurrency,
+        excludes,
+        resume,
+        no_cache,
+        refresh,
+        timeout_secs,
+    } = args;
     let all = load_all_mounts().unwrap_or_default();
     let boundaries = mountkeeper_core::mounts::boundary_points(&root, &all);
     let mut store: Option<Store> = None;
     let mut seed = None;
     let mut resume_frontier = Vec::new();
-    let cache_dir = default_cache_dir(&all);
-    if ensure_safe_dir(&cache_dir).is_ok() {
-        if let Ok(mut s) = Store::open_or_rebuild(&cache_dir.join("cache.db")) {
-            if resume {
-                if let Ok(Some(snap)) = s.latest_scan(&root) {
-                    if snap.status != ScanStatus::Complete {
-                        resume_frontier = snap.frontier.clone();
-                        seed = Some(snap.root.clone());
-                    }
-                }
+    let mut resume_scan_id: Option<i64> = None;
+    if !no_cache {
+        let cache_dir = default_cache_dir(&all);
+        if ensure_safe_dir(&cache_dir).is_ok()
+            && let Ok(s) = Store::open_or_rebuild(&cache_dir.join("cache.db"))
+        {
+            if resume
+                && !refresh
+                && let Ok(Some(snap)) = s.latest_scan(&root)
+                && snap.status != ScanStatus::Complete
+            {
+                resume_frontier = snap.frontier.clone();
+                seed = Some(snap.root.clone());
+                resume_scan_id = Some(snap.scan_id);
             }
             store = Some(s);
         }
     }
     let cfg = ScanConfig {
+        timeout: std::time::Duration::from_secs(timeout_secs),
         concurrency,
         excludes,
         boundaries,
@@ -219,9 +252,10 @@ fn run_scan_thread(
     let root_clone = root.clone();
     match store.as_mut() {
         Some(s) => {
-            let id = s
-                .create_scan(&source, &root, ScanStatus::Partial)
-                .unwrap_or(0);
+            let id = resume_scan_id.unwrap_or_else(|| {
+                s.create_scan(&source, &root, ScanStatus::Partial)
+                    .unwrap_or(0)
+            });
             let mut session = StoreSession {
                 store: s,
                 scan_id: id,

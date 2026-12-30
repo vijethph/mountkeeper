@@ -24,6 +24,8 @@ pub enum Error {
     ReadOnly,
     #[error("operation already exists: {0}")]
     AlreadyExists(PathBuf),
+    #[error("cache locked by another process: {0}")]
+    Locked(String),
 }
 
 impl Error {
@@ -39,6 +41,7 @@ impl Error {
             Error::Cache(_) => "cache",
             Error::JournalCorrupt(_) => "journal_corrupt",
             Error::AlreadyExists(_) => "already_exists",
+            Error::Locked(_) => "locked",
         }
     }
     pub fn is_refusal(&self) -> bool {

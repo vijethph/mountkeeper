@@ -126,11 +126,17 @@ impl Config {
                 .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
                 .map(|d| d.join("mountkeeper").join("config.toml"))
         });
-        if let Some(p) = path {
-            if let Ok(text) = std::fs::read_to_string(p) {
-                if let Ok(cfg) = toml::from_str::<Config>(&text) {
-                    return cfg;
-                }
+        if let Some(p) = path
+            && p.exists()
+        {
+            match std::fs::read_to_string(&p) {
+                Ok(text) => match toml::from_str::<Config>(&text) {
+                    Ok(cfg) => return cfg,
+                    Err(e) => {
+                        eprintln!("warning: ignoring invalid config {}: {e}", p.display())
+                    }
+                },
+                Err(e) => eprintln!("warning: cannot read config {}: {e}", p.display()),
             }
         }
         Self::default()
@@ -143,13 +149,20 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         return Ok(Duration::from_secs(n));
     }
     for (suffix, mult) in [("ms", 0.001f64), ("s", 1.0), ("m", 60.0), ("h", 3600.0)] {
-        if let Some(num) = s.strip_suffix(suffix) {
-            if let Ok(v) = num.parse::<f64>() {
-                return Ok(Duration::from_secs_f64(v * mult));
-            }
+        if let Some(num) = s.strip_suffix(suffix)
+            && let Ok(v) = num.parse::<f64>()
+        {
+            return Ok(Duration::from_secs_f64(v * mult));
         }
     }
     Err(format!("invalid duration '{s}' (try 30s, 5m, 500ms)"))
+}
+
+fn san(s: &str) -> String {
+    mountkeeper_core::safety::sanitize_display_name(s)
+}
+fn san_path(p: &std::path::Path) -> String {
+    san(&p.to_string_lossy())
 }
 
 pub fn exit_code_for(err: &CoreError) -> i32 {
@@ -240,7 +253,7 @@ pub struct ScanOutcome {
 pub fn run_scan(
     cli: &Cli,
     cfg: &Config,
-    root: &PathBuf,
+    root: &std::path::Path,
     mount_id: MountId,
     source: &str,
     timeout: Duration,
@@ -255,18 +268,23 @@ pub fn run_scan(
     let mut store: Option<Store> = None;
     let mut seed = None;
     let mut resume_frontier: Vec<PathBuf> = Vec::new();
+    let mut resume_scan_id: Option<i64> = None;
     if !cli.no_cache {
         let cache_dir = default_cache_dir(&all);
         match ensure_safe_dir(&cache_dir) {
             Ok(_) => {
-                if let Ok(mut s) = Store::open_or_rebuild(&cache_dir.join("cache.db")) {
-                    if cli.resume && !cli.refresh {
-                        if let Ok(Some(snap)) = s.latest_scan(root) {
-                            if snap.status != ScanStatus::Complete {
-                                resume_frontier = snap.frontier.clone();
-                                seed = Some(snap.root.clone());
-                            }
-                        }
+                if let Ok(s) = Store::open_or_rebuild(&cache_dir.join("cache.db")) {
+                    if cli.resume
+                        && !cli.refresh
+                        && let Ok(Some(snap)) = s.latest_scan(root)
+                        && snap.status != ScanStatus::Complete
+                    {
+                        resume_frontier = snap.frontier.clone();
+                        seed = Some(snap.root.clone());
+                        // Resume INTO the same scan row: a fresh scan_id would
+                        // lose the seeded entries (their parent chain resolves
+                        // only inside the original scan) and poison the cache.
+                        resume_scan_id = Some(snap.scan_id);
                     }
                     store = Some(s);
                 }
@@ -284,8 +302,10 @@ pub fn run_scan(
         resume_frontier,
         ..Default::default()
     };
-    let mut scan_id: Option<i64> = None;
-    if let Some(s) = store.as_mut() {
+    let mut scan_id: Option<i64> = resume_scan_id;
+    if scan_id.is_none()
+        && let Some(s) = store.as_mut()
+    {
         scan_id = Some(
             s.create_scan(source, root, ScanStatus::Partial)
                 .unwrap_or(0),
@@ -296,7 +316,7 @@ pub fn run_scan(
             let mut session = StoreSession {
                 store: s,
                 scan_id: id,
-                mount_point: root.clone(),
+                mount_point: root.to_path_buf(),
             };
             mountkeeper_core::scan::scan_seeded(
                 mount_id.clone(),
@@ -423,21 +443,20 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                         schema_version: 1,
                         mounts: &mounts
                     })
-                    .unwrap()
+                    .map_err(|e| CoreError::Cache(format!("json: {e}")))?
                 );
             } else if mounts.is_empty() {
                 println!("no NFS mounts found");
             } else {
                 for m in &mounts {
                     println!(
-                        "{}:{}  {}  {}{}  {}{}",
-                        m.server,
-                        m.export.display(),
-                        m.mount_point.display(),
+                        "{}:{}  {}  {}{}  {}",
+                        san(&m.server),
+                        san_path(&m.export),
+                        san_path(&m.mount_point),
                         m.version.as_deref().unwrap_or(&m.fs_type),
                         if m.read_only { "  [READ-ONLY]" } else { "" },
-                        if m.hard { "hard" } else { "soft" },
-                        ""
+                        if m.hard { "hard" } else { "soft" }
                     );
                 }
             }
@@ -450,7 +469,13 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
             include_snapshots,
         }) => {
             let timeout_dur = match timeout.as_deref() {
-                Some(t) => parse_duration(t).map_err(|e| CoreError::Refused(e))?,
+                Some(t) => match parse_duration(t) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("mountkeeper: {e}");
+                        return Ok(2);
+                    }
+                },
                 None => Duration::from_secs(cfg.timeout_secs.unwrap_or(30)),
             };
             // No path: scan every NFS mount, one after another.
@@ -493,7 +518,7 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                             frontier: r.frontier.clone(),
                             root: r.root.clone(),
                         })
-                        .unwrap()
+                        .map_err(|e| CoreError::Cache(format!("json: {e}")))?
                     );
                 } else {
                     print_scan_human(&outcome, false);
@@ -510,7 +535,7 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                 eprintln!("warning: {w}");
             }
             for item in &plan.items {
-                println!("link {} -> {}", item.src.display(), item.dst.display());
+                println!("link {} -> {}", san_path(&item.src), san_path(&item.dst));
             }
             if *dry_run {
                 println!(
@@ -524,8 +549,7 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
             };
             let permit = session.permit()?;
             let journal = open_journal()?;
-            mountkeeper_core::actions::apply_link(&plan, &permit, journal.as_ref())
-                .map_err(|e| e)?;
+            mountkeeper_core::actions::apply_link(&plan, &permit, journal.as_ref())?;
             println!("linked {} item(s)", plan.items.len());
             Ok(0)
         }
@@ -550,7 +574,7 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                 if plan.large { " [LARGE]" } else { "" }
             );
             for item in &plan.items {
-                println!("  {} -> {}", item.src.display(), item.dst.display());
+                println!("  {} -> {}", san_path(&item.src), san_path(&item.dst));
             }
             if *dry_run {
                 println!("dry-run: nothing moved");
@@ -597,8 +621,8 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                             "{}  {}  {} -> {}  [{}]{}",
                             op.created_at,
                             op.kind,
-                            op.src.display(),
-                            op.dst.display(),
+                            san_path(&op.src),
+                            san_path(&op.dst),
                             op.state,
                             op.error
                                 .as_ref()
@@ -621,7 +645,7 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                         report.cleaned_partials.len()
                     );
                     for p in &report.cleaned_partials {
-                        println!("  removed {}", p.display());
+                        println!("  removed {}", san_path(p));
                     }
                     println!("finished {} removal(s)", report.finished_removals.len());
                     if !report.pending.is_empty() {
@@ -632,12 +656,13 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                         for op in &report.pending {
                             println!(
                                 "  {} {} {} [{}]",
-                                op.id,
-                                op.kind,
-                                op.src.display(),
+                                san(&op.id),
+                                san(&op.kind),
+                                san_path(&op.src),
                                 op.state
                             );
                         }
+                        return Ok(1);
                     }
                 }
                 None => println!("no journal found; nothing to recover"),
@@ -668,10 +693,10 @@ fn resolve_workspace(cfg: &Config, to: Option<&PathBuf>) -> Result<PathBuf, Core
     if let Some(w) = &cfg.workspace {
         return Ok(w.clone());
     }
-    if let Ok(u) = std::env::var("USER") {
-        if !u.is_empty() {
-            return Ok(PathBuf::from(format!("/scratch/{u}")));
-        }
+    if let Ok(u) = std::env::var("USER")
+        && !u.is_empty()
+    {
+        return Ok(PathBuf::from(format!("/scratch/{u}")));
     }
     Err(CoreError::Refused(
         "--to DIR is required (no workspace configured)".into(),

@@ -36,16 +36,13 @@ pub fn layout_kind(w: u16, h: u16) -> LayoutKind {
 
 pub fn render(f: &mut Frame, app: &App) {
     let area = f.area();
-    match layout_kind(area.width, area.height) {
-        LayoutKind::TooSmall => {
-            let p = Paragraph::new(
-                "Terminal too small\nmountkeeper needs at least 60 columns and 15 rows.",
-            )
-            .block(Block::default().borders(Borders::ALL).title("mountkeeper"));
-            f.render_widget(p, area);
-            return;
-        }
-        _ => {}
+    if layout_kind(area.width, area.height) == LayoutKind::TooSmall {
+        let p = Paragraph::new(
+            "Terminal too small\nmountkeeper needs at least 60 columns and 15 rows.",
+        )
+        .block(Block::default().borders(Borders::ALL).title("mountkeeper"));
+        f.render_widget(p, area);
+        return;
     }
     let kind = layout_kind(area.width, area.height);
     let chunks = Layout::default()
@@ -189,7 +186,7 @@ fn render_browser(f: &mut Frame, app: &App, area: Rect, kind: LayoutKind) {
     let detail_idx = frame.cursor.min(vis.len().saturating_sub(1));
     for (i, child) in vis.iter().enumerate() {
         let size = size_of(app, child);
-        let pct = (size * 100 / parent_total.max(1)) as u64;
+        let pct = size * 100 / parent_total.max(1);
         let name = sanitize(&child.name);
         let suffix = if child.kind == EntryKind::Dir {
             "/"
@@ -227,8 +224,6 @@ fn render_browser(f: &mut Frame, app: &App, area: Rect, kind: LayoutKind) {
         };
         let style = if i == frame.cursor {
             super::theme::selected()
-        } else if child.skipped_snapshot || child.is_boundary {
-            super::theme::dim()
         } else {
             super::theme::dim()
         };
