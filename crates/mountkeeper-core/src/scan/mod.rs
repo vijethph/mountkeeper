@@ -377,7 +377,6 @@ pub fn scan_seeded(
                         continue;
                     }
                 };
-                // convert placeholder into a real in-flight entry
                 {
                     let mut flight = shared.in_flight.lock().unwrap();
                     for e in flight.iter_mut() {
@@ -451,7 +450,6 @@ pub fn scan_seeded(
             shared.stop.store(true, Ordering::SeqCst);
             break;
         }
-        // stall check: oldest in-flight call older than the threshold
         {
             let flight = shared.in_flight.lock().unwrap();
             if let Some((since, _)) = flight.iter().min_by_key(|(t, _)| *t)
@@ -475,7 +473,6 @@ pub fn scan_seeded(
                     .map(|f| f.is_empty())
                     .unwrap_or(true);
                 if queue_empty && none_in_flight && rx.is_empty() {
-                    // one last drain attempt before declaring completion
                     match rx.recv_timeout(Duration::from_millis(5)) {
                         Ok(o) => o,
                         Err(_) => break,
@@ -550,12 +547,6 @@ pub fn scan_seeded(
                 if let Some(n) = nodes.get_mut(&out.dir) {
                     n.complete = false;
                 }
-                // root disappearing still yields a (empty) report
-                if out.dir == root
-                    && let Some(n) = nodes.get_mut(&out.dir)
-                {
-                    n.complete = false;
-                }
             }
         }
     }
@@ -576,7 +567,6 @@ pub fn scan_seeded(
     // Unvisited dirs keep complete=false from construction; finalize()
     // propagates incompleteness up, so finished subtrees stay exact.
 
-    // Assemble tree from the flat map.
     let mut root_final = nodes.remove(&root.to_path_buf()).unwrap_or_else(|| {
         let mut n = ScanNode::from_entry(&root_entry);
         n.complete = false;
@@ -585,7 +575,6 @@ pub fn scan_seeded(
     assemble(&mut root_final, &mut nodes);
     root_final.finalize(false);
 
-    submitting_events_note(mount_id.clone(), status);
     ScanReport {
         mount_id,
         mount_point: root.to_path_buf(),
@@ -597,11 +586,6 @@ pub fn scan_seeded(
         duration_ms: started.elapsed().as_millis() as u64,
         frontier,
     }
-}
-
-fn submitting_events_note(_id: MountId, _s: ScanStatus) {
-    // Events are sent by callers that wrap `scan` with a channel consumer in the
-    // TUI/CLI layer via `scan_with_events`; kept here to document the seam.
 }
 
 fn assemble(node: &mut ScanNode, map: &mut HashMap<PathBuf, ScanNode>) {

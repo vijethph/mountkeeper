@@ -227,7 +227,6 @@ fn render_browser(f: &mut Frame, app: &App, area: Rect, kind: LayoutKind) {
         } else {
             super::theme::dim()
         };
-        // selected rows keep dim when not cursor; cursor overrides
         lines.push(Line::from(Span::styled(line, style)));
     }
     let list = Paragraph::new(lines).block(

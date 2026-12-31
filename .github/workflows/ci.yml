@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
 
-# Action refs track the latest major version of each action.
 permissions:
   contents: read
 
@@ -12,24 +11,28 @@ jobs:
   rust:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.89"
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@273327378dc6f7a73955ac726971650682806279 # nextest
       - run: cargo fmt --all -- --check
       - run: cargo clippy -p mountkeeper-core -p mountkeeper --all-targets -- -D warnings
       - run: cargo nextest run -p mountkeeper-core -p mountkeeper
       - run: cargo test -p mountkeeper-core -p mountkeeper --doc
       - run: cargo build -p mountkeeper-core -p mountkeeper
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
   msrv:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.89"
           components: rustfmt, clippy
@@ -41,14 +44,14 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
-      # maturin invokes rustc. Without this step the rustup proxy reads
-      # rust-toolchain.toml and auto-installs 1.89 mid-job, which can fail
-      # with a partially-installed-toolchain component conflict.
-      - uses: dtolnay/rust-toolchain@master
+      # maturin needs rustc from the pinned toolchain.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.89"
           components: rustfmt, clippy
@@ -65,15 +68,17 @@ jobs:
       matrix:
         node-version: [22, 24]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.89"
           components: rustfmt, clippy
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node-version }}
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 12.31.0
       - working-directory: bindings/node
@@ -84,10 +89,11 @@ jobs:
           pnpm exec vitest run
 
   nfs:
-    # Real-NFS integration needs a local NFS server + mount privileges.
-    # Run manually (workflow_dispatch) or on a self-hosted runner.
+    # Manual only: needs an NFS server and mount privileges.
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - run: sudo bash tests/nfs/run.sh

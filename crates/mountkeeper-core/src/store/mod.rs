@@ -166,7 +166,6 @@ impl Store {
             conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))
                 .map_err(|e| Error::Cache(e.to_string()))?;
         }
-        // Plain mode for db file itself.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -377,7 +376,6 @@ impl Store {
             "stalled" => ScanStatus::Stalled,
             _ => ScanStatus::Partial,
         };
-        // Load all entries of the scan and rebuild the tree.
         let mut stmt = self
             .conn
             .prepare(
@@ -518,7 +516,6 @@ impl Store {
             },
         };
         root_node.finalize(false);
-        // frontier paths
         let frontier_rows = self
             .conn
             .prepare("SELECT f.entry_id FROM frontier f JOIN entries e ON e.id=f.entry_id WHERE e.scan_id=?1 ORDER BY f.entry_id")
@@ -537,8 +534,6 @@ impl Store {
             frontier,
         }))
     }
-
-    // ---- operations journal ----
 
     pub fn create_operation(&self, op: &Operation) -> Result<()> {
         self.conn
@@ -608,10 +603,8 @@ fn op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
 }
 
 fn collect_frontier_ids(store: &Store, scan_id: i64, root: &ScanNode, out: &mut Vec<PathBuf>) {
-    // Query frontier entry ids, then map id->path by walking the tree.
     let mut id_by_path: HashMap<PathBuf, i64> = HashMap::new();
     fn walk(n: &ScanNode, map: &mut HashMap<PathBuf, i64>) {
-        // ids are not stored on nodes; rebuilt below from DB instead
         let _ = (n, map);
     }
     let _ = walk;
@@ -637,7 +630,6 @@ fn collect_frontier_ids(store: &Store, scan_id: i64, root: &ScanNode, out: &mut 
         parent_of.insert(r.0, r.2);
         name_of.insert(r.0, r.1);
     }
-    // also need all ancestors
     let mut all = match store
         .conn
         .prepare("SELECT id,parent_id,name FROM entries WHERE scan_id=?1")
@@ -667,11 +659,8 @@ fn collect_frontier_ids(store: &Store, scan_id: i64, root: &ScanNode, out: &mut 
         if !name_of.contains_key(id) {
             continue;
         }
-        // reconstruct path if this id is in frontier set (checked via node walk fallback)
         let _ = id;
     }
-    // Simpler correct path: every frontier node exists in the rebuilt tree;
-    // but tree nodes don't carry DB ids. Reconstruct from root down:
     let _ = root_id;
     fn find_paths(node: &ScanNode, wanted: &HashMap<PathBuf, ()>, out: &mut Vec<PathBuf>) {
         if wanted.contains_key(&node.path) {
@@ -681,7 +670,6 @@ fn collect_frontier_ids(store: &Store, scan_id: i64, root: &ScanNode, out: &mut 
             find_paths(c, wanted, out);
         }
     }
-    // Build wanted set = frontier paths reconstructed from ancestors.
     let frontier_ids: Vec<i64> = {
         let mut s = match store.conn.prepare(
             "SELECT f.entry_id FROM frontier f JOIN entries e ON e.id=f.entry_id WHERE e.scan_id=?1",
@@ -753,7 +741,6 @@ impl DirPersist for StoreSession<'_> {
         );
     }
 }
-// DirPersist needs &mut dyn; provide blanket impl for StoreSession via trait object safety above.
 
 /// Ensure `path` is a real directory (not a symlink), owned by us, mode 0700.
 pub fn ensure_safe_dir(path: &Path) -> Result<PathBuf> {

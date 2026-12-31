@@ -11,9 +11,7 @@ use napi_derive::napi;
 use mountkeeper_core::actions::{LinkPlan, MovePlan};
 use mountkeeper_core::error::Error as CoreError;
 use mountkeeper_core::mounts::{LinuxMountProvider, MountProvider};
-use mountkeeper_core::scan::{
-    EntryKind, RealDirLister, ScanConfig, ScanNode, ScanReport, ScanStatus,
-};
+use mountkeeper_core::scan::{EntryKind, RealDirLister, ScanConfig, ScanNode, ScanReport};
 use mountkeeper_core::{MountId, Session};
 
 fn map_err(e: CoreError) -> napi::Error {
@@ -278,10 +276,4 @@ pub async fn run(argv: Vec<String>) -> Result<i32> {
         .await
         .map_err(|e| join_err_to_napi(&e.to_string()))?;
     Ok(code)
-}
-
-// Keep ScanStatus referenced for the status-string mapping documentation.
-#[allow(dead_code)]
-fn _status_str(s: ScanStatus) -> &'static str {
-    s.as_str()
 }

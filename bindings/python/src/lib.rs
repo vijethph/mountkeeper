@@ -221,16 +221,18 @@ impl PyPlan {
         let permit = session.permit().map_err(|e| to_pyerr(py, &e))?;
         if let Some(plan) = &self.link {
             let plan = plan.clone();
-            Python::detach(py, move || -> Result<Vec<String>, String> {
-                let journal = mountkeeper_bin::cli::open_journal().map_err(|e| e.to_string())?;
+            Python::detach(py, move || -> Result<Vec<String>, (String, String)> {
+                let journal = mountkeeper_bin::cli::open_journal()
+                    .map_err(|e| (e.code().to_string(), e.to_string()))?;
                 mountkeeper_core::actions::apply_link(&plan, &permit, journal.as_ref())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| (e.code().to_string(), e.to_string()))
             })
-            .map_err(|e| PyErr::new::<MountkeeperError, _>(e))
+            .map_err(|(code, msg)| err_with_code(py, &code, msg))
         } else if let Some(plan) = &self.mv {
             let plan = plan.clone();
-            Python::detach(py, move || -> Result<Vec<String>, String> {
-                let journal = mountkeeper_bin::cli::open_journal().map_err(|e| e.to_string())?;
+            Python::detach(py, move || -> Result<Vec<String>, (String, String)> {
+                let journal = mountkeeper_bin::cli::open_journal()
+                    .map_err(|e| (e.code().to_string(), e.to_string()))?;
                 mountkeeper_core::actions::apply_move_plan(
                     &plan,
                     &permit,
@@ -238,9 +240,9 @@ impl PyPlan {
                     link_back,
                     &mut |_| {},
                 )
-                .map_err(|e| e.to_string())
+                .map_err(|e| (e.code().to_string(), e.to_string()))
             })
-            .map_err(|e| PyErr::new::<MountkeeperError, _>(e))
+            .map_err(|(code, msg)| err_with_code(py, &code, msg))
         } else {
             Err(PyErr::new::<MountkeeperError, _>("empty plan"))
         }

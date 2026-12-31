@@ -69,8 +69,6 @@ fn journal_set(store: Option<&Store>, id: &str, state: &str, error: Option<&str>
     Ok(())
 }
 
-// ---------------- Link ----------------
-
 #[derive(Debug, Clone)]
 pub struct LinkItem {
     pub src: PathBuf,
@@ -152,8 +150,6 @@ pub fn apply_link(
     }
     Ok(ids)
 }
-
-// ---------------- Move ----------------
 
 #[derive(Debug, Clone)]
 pub struct MoveItem {
@@ -344,7 +340,6 @@ pub fn plan_move(
         if dst.symlink_metadata().is_ok() {
             return Err(Error::AlreadyExists(dst));
         }
-        // whole-tree checks
         let mut counted_links: HashSet<(u64, u64)> = HashSet::new();
         for (p, m) in walk_tree(src)? {
             let ft = m.file_type();
@@ -378,7 +373,6 @@ pub fn plan_move(
             dst,
         });
     }
-    // space check against the workspace filesystem
     if let Ok(sv) = rustix::fs::statvfs(workspace) {
         let avail = sv.f_bavail.saturating_mul(sv.f_frsize.max(sv.f_bsize));
         if total_bytes > 0 && avail < total_bytes {
@@ -503,7 +497,6 @@ fn copy_item(
         }
         return Ok(());
     }
-    // regular file
     if md.nlink() > 1
         && let Some(first) = ctx.hardlinks.get(&(md.dev(), md.ino()))
     {
@@ -797,8 +790,6 @@ pub fn apply_move_plan(
     Ok(ids)
 }
 
-// ---------------- Recover ----------------
-
 #[derive(Debug, Clone)]
 pub struct RecoverReport {
     pub cleaned_partials: Vec<PathBuf>,
@@ -821,7 +812,6 @@ pub fn recover(journal: &Store, finish_removals: bool) -> Result<RecoverReport> 
         match op.state.as_str() {
             "planned" | "copying" | "verified" => {
                 if op.kind == "link" {
-                    // a link is either there or not
                     let done = op.dst.symlink_metadata().is_ok();
                     journal.set_operation_state(
                         &op.id,
@@ -986,7 +976,6 @@ mod tests {
         apply_link(&plan, &permit, None).unwrap();
         let dst = &plan.items[0].dst;
         assert!(dst.symlink_metadata().unwrap().file_type().is_symlink());
-        // second attempt must refuse (no overwrite)
         assert!(
             plan_link(std::slice::from_ref(&src), &ws, &[]).is_err()
                 || apply_link(&plan, &permit, None).is_err()
@@ -1017,19 +1006,15 @@ mod tests {
         let dst = &plan.items[0].dst;
         assert_eq!(std::fs::read(dst.join("f.txt")).unwrap(), b"hello world");
         assert_eq!(std::fs::read(dst.join("sub/g.bin")).unwrap().len(), 5000);
-        // hard link preserved within tree
         let m1 = std::fs::metadata(dst.join("f.txt")).unwrap();
         let m2 = std::fs::metadata(dst.join("sub/fhard")).unwrap();
         assert_eq!(m1.ino(), m2.ino());
-        // symlink preserved
         assert_eq!(
             std::fs::read_link(dst.join("link")).unwrap(),
             Path::new("f.txt")
         );
-        // link-back at source
         assert!(src.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_link(&src).unwrap(), *dst);
-        // journal done
         let ops = store.list_operations(10).unwrap();
         assert!(ops.iter().any(|o| o.state == "done"));
     }

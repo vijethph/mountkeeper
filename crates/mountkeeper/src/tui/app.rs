@@ -325,7 +325,6 @@ impl App {
         match k {
             Key::Char('q') => {
                 if self.screen == Screen::Confirm {
-                    // handled above
                 } else {
                     self.should_quit = true;
                 }

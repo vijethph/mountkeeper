@@ -55,7 +55,6 @@ pub fn run(cli: &Cli, cfg: &Config) -> i32 {
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let mut app = App::new(mounts, cli.scan_only, workspace);
 
-    // restore terminal on panic
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = crossterm::terminal::disable_raw_mode();
@@ -91,7 +90,6 @@ pub fn run(cli: &Cli, cfg: &Config) -> i32 {
         if app.should_quit {
             break;
         }
-        // drain scan results
         let mut effects: Vec<Effect> = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             effects.extend(app.update(ev));

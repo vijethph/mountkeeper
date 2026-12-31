@@ -478,7 +478,6 @@ fn dispatch_inner(cli: &Cli, cfg: &Config) -> Result<i32, CoreError> {
                 },
                 None => Duration::from_secs(cfg.timeout_secs.unwrap_or(30)),
             };
-            // No path: scan every NFS mount, one after another.
             let targets: Vec<(PathBuf, MountId, String)> = match path {
                 Some(_) => vec![resolve_scan_target(path.as_ref())?],
                 None => load_mounts()?

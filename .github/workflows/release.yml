@@ -4,11 +4,6 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# Builds artifacts on a version tag and smoke-tests them, then publishes:
-# crates.io (OIDC trusted publishing), PyPI (OIDC pending publisher), and
-# npm (OIDC trusted publishing, no token). See the internal release
-# runbook before the first tag.
-# Publish jobs run only on tag pushes, never on workflow_dispatch.
 permissions:
   contents: read
 
@@ -28,12 +23,12 @@ jobs:
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Must match rust-toolchain.toml: cargo in the checkout runs under
-          # the pinned 1.89 toolchain, so targets installed into "stable"
-          # are invisible and musl builds fail with E0463 (no core crate).
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          # Pin must match rust-toolchain.toml or targets land in the wrong toolchain (E0463).
           toolchain: "1.89"
           components: rustfmt, clippy
           targets: ${{ matrix.target }}
@@ -41,7 +36,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release -p mountkeeper --target ${{ matrix.target }}
       - run: ./target/${{ matrix.target }}/release/mountkeeper mounts --json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: binary-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/mountkeeper
@@ -62,14 +57,16 @@ jobs:
           - target: aarch64-unknown-linux-musl
             manylinux: musllinux_1_2
     steps:
-      - uses: actions/checkout@v7
-      - uses: PyO3/maturin-action@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
           working-directory: bindings/python
           args: --release -i python3.11 --compatibility pypi -o ../../dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheel-${{ matrix.platform.target }}
           path: dist/*.whl
@@ -78,13 +75,15 @@ jobs:
   sdist:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.11"
       - run: pip install maturin
       - run: maturin build --sdist --manifest-path bindings/python/Cargo.toml -o dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sdist
           path: dist/*.tar.gz
@@ -106,48 +105,33 @@ jobs:
             runner: ubuntu-24.04-arm
             ld_library_path: "/usr/aarch64-linux-musl/lib:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Must match rust-toolchain.toml: cargo in the checkout runs under
-          # the pinned 1.89 toolchain, so targets installed into "stable"
-          # are invisible and musl builds fail with E0463 (no core crate).
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
           toolchain: "1.89"
           components: rustfmt, clippy
           targets: ${{ matrix.target }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 12.31.0
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      # The musl cdylib link needs libgcc_s.so.1. On the ARM runner the
-      # musl linker does not search the glibc multiarch directory that
-      # holds the file (x86_64 musl links fine; ARM musl fails with
-      # "cannot find libgcc_s.so.1"). Expose the glibc copy in the musl
-      # sysroot lib dir and via LIBRARY_PATH on the build step below.
+      # ARM musl cdylib link needs libgcc_s.so.1 in the musl search path.
       - if: matrix.target == 'aarch64-unknown-linux-musl'
         run: |
           sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "--- aarch64-linux-musl-gcc search dirs ---"
-          aarch64-linux-musl-gcc -print-search-dirs | head -3 || true
-          echo "--- libgcc_s candidates ---"
-          find /usr/lib/gcc /usr/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu -name 'libgcc_s*' 2>/dev/null || true
           found=$(find /usr/lib/gcc /usr/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu -name 'libgcc_s.so.1' 2>/dev/null | head -n 1)
-          if [ -z "$found" ]; then
-            found=$(find /usr/lib/gcc /usr/aarch64-linux-gnu -name 'libgcc_s.so' 2>/dev/null | head -n 1)
-          fi
-          echo "libgcc_s selected: $found"
+          [ -n "$found" ] || found=$(find /usr/lib/gcc /usr/aarch64-linux-gnu -name 'libgcc_s.so' 2>/dev/null | head -n 1)
           sudo mkdir -p /usr/aarch64-linux-musl/lib
           sudo ln -sf "$found" /usr/aarch64-linux-musl/lib/libgcc_s.so.1
           sudo ln -sf "$found" /usr/aarch64-linux-musl/lib/libgcc_s.so
           gcc_lib_dir=$(dirname "$(aarch64-linux-gnu-gcc -print-libgcc-file-name)")
-          echo "gcc lib dir: $gcc_lib_dir"
-          if [ ! -e "$gcc_lib_dir/libgcc_s.so.1" ]; then
-            sudo ln -sf "$found" "$gcc_lib_dir/libgcc_s.so.1"
-          fi
+          [ -e "$gcc_lib_dir/libgcc_s.so.1" ] || sudo ln -sf "$found" "$gcc_lib_dir/libgcc_s.so.1"
       - working-directory: bindings/node
         env:
           LIBRARY_PATH: ${{ matrix.ld_library_path }}
@@ -157,7 +141,7 @@ jobs:
       - if: ${{ !contains(matrix.target, 'musl') }}
         working-directory: bindings/node
         run: pnpm exec vitest run
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: node-${{ matrix.target }}
           path: bindings/node/*.node
@@ -172,15 +156,14 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.89"
           components: rustfmt, clippy
-      # First publish of each crate must be manual with a token (cargo login
-      # token confirmed to have publish permission). This OIDC job works only
-      # after the manual publish and a trusted-publisher config per crate.
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - run: cargo publish -p mountkeeper-core
         env:
@@ -199,16 +182,16 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: wheel-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: sdist
           path: dist
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
   publish-npm:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -219,27 +202,24 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 12.31.0
       - working-directory: bindings/node
         run: pnpm install --frozen-lockfile
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: node-*
           path: bindings/node/artifacts
           merge-multiple: true
-      # OIDC trusted publishing: no token secret. The npm CLI detects the
-      # GitHub OIDC environment (id-token: write above) and exchanges it for
-      # a short-lived credential. A trusted publisher must exist on npm for
-      # the root package and for each platform package, bound to this
-      # repository, this workflow file (release.yml), and the npm
-      # environment. Direct publish is allowed in those configurations.
+      # OIDC trusted publishing (no token secret); platforms first, root last.
       - working-directory: bindings/node
         run: |
           mkdir -p artifacts
@@ -247,7 +227,7 @@ jobs:
           pnpm exec napi create-npm-dirs
           pnpm exec napi artifacts --output-dir artifacts
           npm install -g npm@12
-          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.optionalDependencies={}; for (const d of fs.readdirSync('npm')) { const q=JSON.parse(fs.readFileSync('npm/'+d+'/package.json','utf8')); p.optionalDependencies[q.name]=q.version; } fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');"
+          node scripts/sync-optional-deps.mjs
           for d in npm/*/; do
             name=$(node -p "require('./$d/package.json').name")
             ver=$(node -p "require('./$d/package.json').version")

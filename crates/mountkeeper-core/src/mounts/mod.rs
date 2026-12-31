@@ -261,13 +261,11 @@ mod tests {
 43 30 0:40 / /mnt/v6 rw - nfs4 [2001:db8::2]:/data vers=4.1,hard,rw\n\
 44 30 0:41 / /auto rw - autofs systemd-1 rw\n\
 45 40 0:37 / /mnt/nas\\040office/bind rw - nfs4 nas01:/home vers=4.2,hard,rw\n";
-    // note line 41 device differs on purpose to exercise (device,root) dedup separately below
 
     #[test]
     fn parses_nfs_and_decodes_octal_spaces() {
         let all = parse_mountinfo(FIXTURE).unwrap();
         let nfs = nfs_mounts(&all);
-        // lines: 40 nfs4, 41 nfs, 43 nfs4 ipv6 ; line42 is nfs6 (wrong type), 45 bind duplicate device+root as line40? device 0:37 vs 0:37? check below
         assert!(
             nfs.iter()
                 .any(|m| m.mount_point == Path::new("/mnt/nas office"))
@@ -293,7 +291,6 @@ mod tests {
         let all = parse_mountinfo(FIXTURE).unwrap();
         let nfs = nfs_mounts(&all);
         assert!(!nfs.iter().any(|m| m.fs_type == "autofs"));
-        // line45 has same device 0:37 and root "/" as... no, line40 device 0:37 root "/" too -> dedup drops bind
         let count_nas01_home = nfs
             .iter()
             .filter(|m| m.server == "nas01" && m.export == Path::new("/home"))
