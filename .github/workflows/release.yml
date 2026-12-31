@@ -247,5 +247,5 @@ jobs:
           ls -la artifacts/*.node
           pnpm exec napi create-npm-dirs
           pnpm exec napi artifacts --output-dir artifacts
-          pnpm exec napi prepublish -t npm
+          pnpm exec napi prepublish -t npm --no-gh-release
           npm publish --access public
