@@ -132,9 +132,22 @@ jobs:
       - if: matrix.target == 'aarch64-unknown-linux-musl'
         run: |
           sudo apt-get install -y gcc-aarch64-linux-gnu
-          if [ -e /lib/aarch64-linux-gnu/libgcc_s.so.1 ]; then
-            sudo mkdir -p /usr/aarch64-linux-musl/lib
-            sudo ln -sf /lib/aarch64-linux-gnu/libgcc_s.so.1 /usr/aarch64-linux-musl/lib/libgcc_s.so.1
+          echo "--- aarch64-linux-musl-gcc search dirs ---"
+          aarch64-linux-musl-gcc -print-search-dirs | head -3 || true
+          echo "--- libgcc_s candidates ---"
+          find /usr/lib/gcc /usr/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu -name 'libgcc_s*' 2>/dev/null || true
+          found=$(find /usr/lib/gcc /usr/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu -name 'libgcc_s.so.1' 2>/dev/null | head -n 1)
+          if [ -z "$found" ]; then
+            found=$(find /usr/lib/gcc /usr/aarch64-linux-gnu -name 'libgcc_s.so' 2>/dev/null | head -n 1)
+          fi
+          echo "libgcc_s selected: $found"
+          sudo mkdir -p /usr/aarch64-linux-musl/lib
+          sudo ln -sf "$found" /usr/aarch64-linux-musl/lib/libgcc_s.so.1
+          sudo ln -sf "$found" /usr/aarch64-linux-musl/lib/libgcc_s.so
+          gcc_lib_dir=$(dirname "$(aarch64-linux-gnu-gcc -print-libgcc-file-name)")
+          echo "gcc lib dir: $gcc_lib_dir"
+          if [ ! -e "$gcc_lib_dir/libgcc_s.so.1" ]; then
+            sudo ln -sf "$found" "$gcc_lib_dir/libgcc_s.so.1"
           fi
       - working-directory: bindings/node
         env:
