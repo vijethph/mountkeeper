@@ -235,10 +235,14 @@ jobs:
           pattern: node-*
           path: bindings/node/artifacts
           merge-multiple: true
-      # Bootstrap path: NPM_TOKEN automation secret publishes the platform
-      # packages and the root package. After a trusted publisher exists for
-      # each of the five packages, delete NPM_TOKEN and the NODE_AUTH_TOKEN
-      # env below, and the same commands publish through OIDC instead.
+      # Bootstrap path: NPM_TOKEN stages the platform packages and the root
+      # package (npm stage publish needs no OTP). A maintainer approves the
+      # staged versions with 2FA on npmjs.com before they go live. Direct
+      # npm publish fails with EOTP for tokens that are not automation
+      # tokens, and bypass-2FA direct publishing ends in January/February
+      # 2027. After a trusted publisher exists for each of the five
+      # packages, switch this job to OIDC: delete NPM_TOKEN and the
+      # NODE_AUTH_TOKEN env below, and stage (or publish) through OIDC.
       - working-directory: bindings/node
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -247,5 +251,11 @@ jobs:
           ls -la artifacts/*.node
           pnpm exec napi create-npm-dirs
           pnpm exec napi artifacts --output-dir artifacts
-          pnpm exec napi prepublish -t npm --no-gh-release
-          npm publish --access public
+          npm install -g npm@12
+          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.optionalDependencies={}; for (const d of fs.readdirSync('npm')) { const q=JSON.parse(fs.readFileSync('npm/'+d+'/package.json','utf8')); p.optionalDependencies[q.name]=q.version; } fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');"
+          for d in npm/*/; do
+            echo "Staging $d"
+            (cd "$d" && npm stage publish --access public)
+          done
+          echo "Staging root package"
+          npm stage publish --access public
