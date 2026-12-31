@@ -6,9 +6,8 @@ on:
 
 # Builds artifacts on a version tag and smoke-tests them, then publishes:
 # crates.io (OIDC trusted publishing), PyPI (OIDC pending publisher), and
-# npm (automation-token bootstrap until trusted publishers exist for the
-# root and platform packages, then switch the npm job to OIDC by removing
-# NODE_AUTH_TOKEN). See the internal release runbook before the first tag.
+# npm (OIDC trusted publishing, no token). See the internal release
+# runbook before the first tag.
 # Publish jobs run only on tag pushes, never on workflow_dispatch.
 permissions:
   contents: read
@@ -235,17 +234,13 @@ jobs:
           pattern: node-*
           path: bindings/node/artifacts
           merge-multiple: true
-      # Bootstrap path: NPM_TOKEN stages the platform packages and the root
-      # package (npm stage publish needs no OTP). A maintainer approves the
-      # staged versions with 2FA on npmjs.com before they go live. Direct
-      # npm publish fails with EOTP for tokens that are not automation
-      # tokens, and bypass-2FA direct publishing ends in January/February
-      # 2027. After a trusted publisher exists for each of the five
-      # packages, switch this job to OIDC: delete NPM_TOKEN and the
-      # NODE_AUTH_TOKEN env below, and stage (or publish) through OIDC.
+      # OIDC trusted publishing: no token secret. The npm CLI detects the
+      # GitHub OIDC environment (id-token: write above) and exchanges it for
+      # a short-lived credential. A trusted publisher must exist on npm for
+      # the root package and for each platform package, bound to this
+      # repository, this workflow file (release.yml), and the npm
+      # environment. Direct publish is allowed in those configurations.
       - working-directory: bindings/node
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           mkdir -p artifacts
           ls -la artifacts/*.node
@@ -254,8 +249,20 @@ jobs:
           npm install -g npm@12
           node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.optionalDependencies={}; for (const d of fs.readdirSync('npm')) { const q=JSON.parse(fs.readFileSync('npm/'+d+'/package.json','utf8')); p.optionalDependencies[q.name]=q.version; } fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');"
           for d in npm/*/; do
-            echo "Staging $d"
-            (cd "$d" && npm stage publish --access public)
+            name=$(node -p "require('./$d/package.json').name")
+            ver=$(node -p "require('./$d/package.json').version")
+            if npm view "$name@$ver" version >/dev/null 2>&1; then
+              echo "Skip $name@$ver (already published)"
+            else
+              echo "Publishing $name@$ver"
+              (cd "$d" && npm publish --access public)
+            fi
           done
-          echo "Staging root package"
-          npm stage publish --access public
+          name=$(node -p "require('./package.json').name")
+          ver=$(node -p "require('./package.json').version")
+          if npm view "$name@$ver" version >/dev/null 2>&1; then
+            echo "Skip $name@$ver (already published)"
+          else
+            echo "Publishing root package $name@$ver"
+            npm publish --access public
+          fi
