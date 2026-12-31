@@ -1,6 +1,6 @@
 {
   "name": "mountkeeper",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Find NFS mounts, rank space use, link or move files to local disk",
   "main": "index.js",
   "types": "index.d.ts",
