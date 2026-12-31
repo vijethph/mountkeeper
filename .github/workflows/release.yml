@@ -105,6 +105,7 @@ jobs:
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
+            ld_library_path: "/usr/aarch64-linux-musl/lib:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -123,7 +124,21 @@ jobs:
           version: 12.31.0
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # The musl cdylib link needs libgcc_s.so.1. On the ARM runner the
+      # musl linker does not search the glibc multiarch directory that
+      # holds the file (x86_64 musl links fine; ARM musl fails with
+      # "cannot find libgcc_s.so.1"). Expose the glibc copy in the musl
+      # sysroot lib dir and via LIBRARY_PATH on the build step below.
+      - if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          if [ -e /lib/aarch64-linux-gnu/libgcc_s.so.1 ]; then
+            sudo mkdir -p /usr/aarch64-linux-musl/lib
+            sudo ln -sf /lib/aarch64-linux-gnu/libgcc_s.so.1 /usr/aarch64-linux-musl/lib/libgcc_s.so.1
+          fi
       - working-directory: bindings/node
+        env:
+          LIBRARY_PATH: ${{ matrix.ld_library_path }}
         run: |
           pnpm install --frozen-lockfile
           pnpm exec napi build --target ${{ matrix.target }} --release --platform
